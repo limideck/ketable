@@ -4,10 +4,21 @@ import path from 'path';
 import type { BaseSummary, BitableBase } from '../src/types';
 import { SEED_BASE } from '../src/data/seedData';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+export const DATA_DIR = path.resolve(process.cwd(), 'data');
 const LEGACY_STORE_PATH = path.resolve(DATA_DIR, 'bitable-store.json');
-const BASES_DIR = path.resolve(DATA_DIR, 'bases');
+export const BASES_DIR = path.resolve(DATA_DIR, 'bases');
 export const UPLOADS_DIR = path.resolve(DATA_DIR, 'uploads');
+
+function generateInboundToken(): string {
+  return crypto.randomBytes(20).toString('hex');
+}
+
+function ensureInboundToken(base: BitableBase): BitableBase {
+  if (typeof base.inboundToken === 'string' && base.inboundToken.length >= 24) {
+    return base;
+  }
+  return { ...base, inboundToken: generateInboundToken() };
+}
 
 function ensureDirs(): void {
   if (!fs.existsSync(DATA_DIR)) fs.mkdirSync(DATA_DIR, { recursive: true });
@@ -122,6 +133,11 @@ export function readLocalBaseById(baseId: string): BitableBase | null {
     const raw = fs.readFileSync(target, 'utf-8');
     const parsed = JSON.parse(raw) as BitableBase;
     if (parsed && Array.isArray(parsed.tables) && parsed.tables.length > 0) {
+      if (!parsed.inboundToken || parsed.inboundToken.length < 24) {
+        const updated = ensureInboundToken(parsed);
+        writeBaseFile(updated);
+        return updated;
+      }
       return parsed;
     }
   } catch {
@@ -144,7 +160,15 @@ export function readLocalBase(): BitableBase {
 
 export function writeLocalBase(base: BitableBase): void {
   const safeId = isValidId(base.id) ? base.id : SEED_BASE.id;
-  writeBaseFile({ ...base, id: safeId });
+  writeBaseFile(ensureInboundToken({ ...base, id: safeId }));
+}
+
+export function rotateLocalBaseInboundToken(baseId: string): string | null {
+  const existing = readLocalBaseById(baseId);
+  if (!existing) return null;
+  const nextToken = generateInboundToken();
+  writeBaseFile({ ...existing, inboundToken: nextToken });
+  return nextToken;
 }
 
 export function createLocalBase(title: string): BitableBase {

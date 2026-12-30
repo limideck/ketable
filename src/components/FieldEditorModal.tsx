@@ -321,6 +321,12 @@ export function FieldEditorModal({
                 );
               })}
             </div>
+            {mode === 'edit' && initialField && !initialField.isPrimary && type !== initialField.type && (
+              <div className="mt-2 px-3 py-2 rounded-md bg-[#FFF5E5] border border-[#FFE0A6] text-[12px] text-[#B25E09]">
+                保存后将把已有记录从「{FIELD_TYPE_META[initialField.type].label}」平滑转换为「{FIELD_TYPE_META[type].label}」
+                {(type === 'select' || type === 'multiSelect') && '，并自动从现有值中提取去重选项'}。
+              </div>
+            )}
           </div>
 
           {(type === 'number' || type === 'formula' || type === 'lookup') && (

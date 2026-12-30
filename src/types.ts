@@ -211,7 +211,7 @@ export interface ActivityLogEntry {
   tableId?: string;
 }
 
-export type AutomationTriggerType = 'recordCreated' | 'fieldChanged';
+export type AutomationTriggerType = 'recordCreated' | 'fieldChanged' | 'schedule';
 export type AutomationActionType = 'updateField' | 'webhook' | 'aiFill';
 
 export interface AutomationRule {
@@ -222,6 +222,10 @@ export interface AutomationRule {
   trigger: AutomationTriggerType;
   triggerFieldId?: string;
   triggerValue?: string;
+  // Schedule trigger config
+  scheduleFreq?: 'daily' | 'weekly';
+  scheduleTime?: string; // HH:MM
+  scheduleDay?: number; // 0 (Sun) - 6 (Sat)
   action: AutomationActionType;
   actionFieldId?: string;
   actionValue?: string;
@@ -229,6 +233,15 @@ export interface AutomationRule {
   lastRunAt?: string;
   lastResult?: string;
   runCount?: number;
+}
+
+export interface BackupSummary {
+  filename: string;
+  baseId: string;
+  baseTitle: string;
+  reason: string;
+  size: number;
+  createdAt: string;
 }
 
 export interface BaseSummary {
@@ -291,6 +304,7 @@ export interface BitableBase {
   trash?: TrashItem[];
   activityLogs?: ActivityLogEntry[];
   automations?: AutomationRule[];
+  inboundToken?: string;
   updatedAt: string;
 }
 

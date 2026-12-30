@@ -7,12 +7,15 @@ import {
   FolderKanban,
   Group,
   History,
+  LayoutGrid,
   Loader2,
+  MessageSquareText,
   Paintbrush,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
   Redo2,
+  Replace,
   Rows3,
   Search,
   Sparkles,
@@ -34,6 +37,7 @@ import type {
   DataTable,
   FieldSchema,
   FilterRule,
+  OptionColorKey,
   RowHeightMode,
   SelectOption,
   SortRule,
@@ -42,6 +46,7 @@ import type {
   TrashItem,
   ViewType,
 } from './types';
+import { OPTION_COLOR_KEYS } from './types';
 import { SEED_BASE } from './data/seedData';
 import { applyViewTransforms, getDisplayText, uid } from './utils/tableEngine';
 import { deriveTableRecords } from './utils/formulaEngine';
@@ -78,6 +83,11 @@ import { AICreateTableModal } from './components/AICreateTableModal';
 import { BaseSwitcherModal } from './components/BaseSwitcherModal';
 import { AutomationsModal } from './components/AutomationsModal';
 import { TrashLogsModal } from './components/TrashLogsModal';
+import { TemplatesModal } from './components/TemplatesModal';
+import { FindReplaceModal } from './components/FindReplaceModal';
+import { AITextToRecordModal } from './components/AITextToRecordModal';
+import { NLQueryModal } from './components/NLQueryModal';
+import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
 import {
   ConditionalFormatPopover,
   FieldsPopover,
@@ -175,6 +185,12 @@ export default function App() {
   const [baseSwitcherOpen, setBaseSwitcherOpen] = useState(false);
   const [automationsOpen, setAutomationsOpen] = useState(false);
   const [trashOpen, setTrashOpen] = useState(false);
+  const [templatesOpen, setTemplatesOpen] = useState(false);
+  const [findReplaceOpen, setFindReplaceOpen] = useState(false);
+  const [aiRecordOpen, setAiRecordOpen] = useState(false);
+  const [nlQueryOpen, setNlQueryOpen] = useState(false);
+  const addViewBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [addViewMenuPos, setAddViewMenuPos] = useState<{ top: number; left: number } | null>(null);
   const [aiLoadingKeys, setAiLoadingKeys] = useState<Set<string>>(new Set());
   const [batchAIProgress, setBatchAIProgress] = useState<{ done: number; total: number } | null>(
     null
@@ -371,6 +387,9 @@ export default function App() {
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
         e.preventDefault();
         redo();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setFindReplaceOpen(true);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -610,6 +629,36 @@ export default function App() {
       }
     },
     [base.automations, base.tables, base.members, commit]
+  );
+
+  const handleBatchUpdateCells = useCallback(
+    (updates: Array<{ recordId: string; fieldId: string; value: CellValue }>) => {
+      if (updates.length === 0) return;
+      const now = new Date().toISOString();
+      const byRecord = new Map<string, Array<{ fieldId: string; value: CellValue }>>();
+      for (const u of updates) {
+        const arr = byRecord.get(u.recordId) ?? [];
+        arr.push({ fieldId: u.fieldId, value: u.value });
+        byRecord.set(u.recordId, arr);
+      }
+      commit((prev) => ({
+        ...prev,
+        tables: prev.tables.map((t) => {
+          if (t.id !== prev.activeTableId) return t;
+          return {
+            ...t,
+            records: t.records.map((r) => {
+              const patch = byRecord.get(r.id);
+              if (!patch) return r;
+              const nextValues = { ...r.values };
+              for (const p of patch) nextValues[p.fieldId] = p.value;
+              return { ...r, values: nextValues, updatedAt: now };
+            }),
+          };
+        }),
+      }));
+    },
+    [commit]
   );
 
   // Record handlers (with bidirectional relation sync + incremental API upsert + automations)
@@ -1053,6 +1102,74 @@ export default function App() {
         }
 
         const exists = activeTbl.fields.some((f) => f.id === nextField.id);
+        const existingField = exists
+          ? activeTbl.fields.find((f) => f.id === nextField.id)
+          : undefined;
+        const typeChanged = Boolean(existingField && existingField.type !== nextField.type);
+
+        // Smooth value conversion when changing field type
+        let convertedRecords: TableRecord[] | null = null;
+        if (typeChanged && existingField) {
+          const baseOpts: SelectOption[] = nextField.options ? [...nextField.options] : [];
+          const optMap = new Map<string, string>(baseOpts.map((o) => [o.label, o.id]));
+
+          const ensureOption = (label: string): string => {
+            const existing = optMap.get(label);
+            if (existing) return existing;
+            const id = uid('opt');
+            const color: OptionColorKey =
+              OPTION_COLOR_KEYS[baseOpts.length % OPTION_COLOR_KEYS.length];
+            baseOpts.push({ id, label, color });
+            optMap.set(label, id);
+            return id;
+          };
+
+          convertedRecords = activeTbl.records.map((r) => {
+            const raw = r.values[nextField.id];
+            const text = getDisplayText(raw, existingField, prev.members, prev.tables).trim();
+            let nextVal: CellValue = raw;
+
+            if (nextField.type === 'select') {
+              nextVal = text ? ensureOption(text.slice(0, 30)) : null;
+            } else if (nextField.type === 'multiSelect') {
+              const parts = text
+                .split(/[,，、;；]/)
+                .map((s) => s.trim())
+                .filter(Boolean);
+              nextVal = parts.map((p) => ensureOption(p.slice(0, 30)));
+            } else if (nextField.type === 'number') {
+              const n = Number(text.replace(/[,¥%\s]/g, ''));
+              nextVal = text && Number.isFinite(n) ? n : null;
+            } else if (nextField.type === 'rating') {
+              const n = Number(text);
+              nextVal = Number.isFinite(n) ? Math.max(0, Math.min(5, Math.round(n))) : 0;
+            } else if (nextField.type === 'progress') {
+              const n = Number(text.replace(/%/g, ''));
+              nextVal = Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : 0;
+            } else if (nextField.type === 'checkbox') {
+              nextVal = /^(true|1|是|✓|yes|已完成)$/i.test(text);
+            } else if (
+              nextField.type === 'text' ||
+              nextField.type === 'longText' ||
+              nextField.type === 'url' ||
+              nextField.type === 'email' ||
+              nextField.type === 'phone' ||
+              nextField.type === 'date'
+            ) {
+              nextVal = text;
+            }
+
+            return {
+              ...r,
+              values: { ...r.values, [nextField.id]: nextVal },
+            };
+          });
+
+          if (nextField.type === 'select' || nextField.type === 'multiSelect') {
+            nextField = { ...nextField, options: baseOpts };
+          }
+        }
+
         const nextTables = prev.tables.map((t) => {
           if (t.id === activeTbl.id) {
             const nextFields = exists
@@ -1064,7 +1181,12 @@ export default function App() {
                   ...v,
                   fieldOrder: [...v.fieldOrder, nextField.id],
                 }));
-            return { ...t, fields: nextFields, views: nextViews };
+            return {
+              ...t,
+              fields: nextFields,
+              views: nextViews,
+              records: convertedRecords ?? t.records,
+            };
           }
           if (reverseToAdd && t.id === reverseToAdd.tableId) {
             return {
@@ -1476,6 +1598,7 @@ export default function App() {
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
+          <PWAInstallButton />
           <button
             type="button"
             onClick={() => setAutomationsOpen(true)}
@@ -1640,6 +1763,14 @@ export default function App() {
                 <Sparkles className="w-4 h-4" />
                 <span>AI 智能建表</span>
               </button>
+              <button
+                type="button"
+                onClick={() => setTemplatesOpen(true)}
+                className="w-full flex items-center gap-2 px-2.5 py-2 rounded-md text-[13px] text-[#4E5969] hover:bg-[#ECEEF1] hover:text-[#1F2329] transition-colors"
+              >
+                <LayoutGrid className="w-4 h-4" />
+                <span>模板中心</span>
+              </button>
             </div>
 
             <div className="p-3 border-t border-[#EBEDF0] text-[11.5px] text-[#8F959E] space-y-1.5">
@@ -1713,43 +1844,61 @@ export default function App() {
               );
             })}
 
-            {/* Add View Menu */}
-            <div className="relative ml-1">
+            {/* Add View Menu (fixed viewport positioning to prevent overflow-x clipping) */}
+            <div className="relative ml-1 shrink-0">
               <button
+                ref={addViewBtnRef}
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                  setOpenPopover(openPopover === 'addView' ? null : 'addView');
+                  if (openPopover === 'addView') {
+                    setOpenPopover(null);
+                    setAddViewMenuPos(null);
+                  } else {
+                    const rect = addViewBtnRef.current?.getBoundingClientRect();
+                    if (rect) {
+                      const left = Math.min(
+                        Math.max(8, rect.left),
+                        window.innerWidth - 172
+                      );
+                      setAddViewMenuPos({ top: rect.bottom + 4, left });
+                    }
+                    setOpenPopover('addView');
+                  }
                 }}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[12.5px] text-[#646A73] hover:text-[#3370FF] hover:bg-[#F5F6F7] whitespace-nowrap shrink-0 transition-colors"
               >
                 <Plus className="w-3.5 h-3.5" />
                 添加视图
               </button>
-
-              {openPopover === 'addView' && (
-                <div
-                  onClick={(e) => e.stopPropagation()}
-                  className="absolute left-0 top-[calc(100%+4px)] z-50 w-40 bg-white border border-[#DEE0E3] rounded-lg shadow-[0_8px_24px_rgba(31,35,41,0.14)] py-1 animate-fade-in-scale"
-                >
-                  {VIEW_TYPE_LABELS.map((item) => (
-                    <button
-                      key={item.type}
-                      type="button"
-                      onClick={() => handleAddView(item.type)}
-                      className="w-full flex items-center gap-2 px-3 py-1.5 text-[13px] text-[#1F2329] hover:bg-[#F5F6F7] text-left"
-                    >
-                      <ViewTypeIcon
-                        type={item.type}
-                        className="w-3.5 h-3.5 text-[#3370FF]"
-                      />
-                      {item.label}
-                    </button>
-                  ))}
-                </div>
-              )}
             </div>
           </div>
+
+          {openPopover === 'addView' && addViewMenuPos && (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{ top: addViewMenuPos.top, left: addViewMenuPos.left }}
+              className="fixed z-[70] w-40 bg-white border border-[#DEE0E3] rounded-lg shadow-[0_10px_28px_rgba(31,35,41,0.16)] py-1 animate-fade-in-scale"
+            >
+              {VIEW_TYPE_LABELS.map((item) => (
+                <button
+                  key={item.type}
+                  type="button"
+                  onClick={() => {
+                    handleAddView(item.type);
+                    setAddViewMenuPos(null);
+                  }}
+                  className="w-full flex items-center gap-2 px-3 py-1.5 text-[13px] text-[#1F2329] hover:bg-[#F5F6F7] text-left"
+                >
+                  <ViewTypeIcon
+                    type={item.type}
+                    className="w-3.5 h-3.5 text-[#3370FF]"
+                  />
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          )}
 
           {/* Native Interactive Toolbar (hidden in Form view for clean focus) */}
           {activeView.type !== 'form' && (
@@ -2002,6 +2151,35 @@ export default function App() {
                     )}
                   </button>
                 )}
+
+                <span className="hidden lg:inline-block w-px h-4 bg-[#EBEDF0] mx-0.5" />
+                <button
+                  type="button"
+                  onClick={() => setFindReplaceOpen(true)}
+                  title="查找与替换 (Ctrl+F)"
+                  className="hidden md:inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-[12.5px] text-[#646A73] hover:bg-[#F5F6F7] hover:text-[#1F2329] whitespace-nowrap transition-colors"
+                >
+                  <Replace className="w-3.5 h-3.5" />
+                  替换
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setAiRecordOpen(true)}
+                  title="粘贴文本由 AI 提取并新增记录"
+                  className="hidden lg:inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-[12.5px] text-[#245BDB] hover:bg-[#EBF2FF] whitespace-nowrap transition-colors"
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  AI 录表
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setNlQueryOpen(true)}
+                  title="自然语言筛选与问答"
+                  className="hidden lg:inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-[12.5px] text-[#245BDB] hover:bg-[#EBF2FF] whitespace-nowrap transition-colors"
+                >
+                  <MessageSquareText className="w-3.5 h-3.5" />
+                  AI 问答
+                </button>
               </div>
 
               {/* Right Controls: Undo / Redo + Live Search */}
@@ -2080,6 +2258,7 @@ export default function App() {
               }}
               onClearSelection={() => setSelectedRecordIds(new Set())}
               onUpdateCell={handleUpdateCell}
+              onBatchUpdateCells={handleBatchUpdateCells}
               onAddRecord={handleAddRecord}
               onDeleteRecords={handleDeleteRecords}
               onDuplicateRecords={handleDuplicateRecords}
@@ -2335,11 +2514,16 @@ export default function App() {
 
       {automationsOpen && (
         <AutomationsModal
+          baseId={base.id}
+          inboundToken={base.inboundToken}
           tables={base.tables}
           activeTableId={activeTable.id}
           automations={base.automations ?? []}
           onChangeAutomations={(next: AutomationRule[]) =>
             commit((prev) => ({ ...prev, automations: next }), false)
+          }
+          onInboundTokenRotated={(nextToken) =>
+            commit((prev) => ({ ...prev, inboundToken: nextToken }), false)
           }
           onClose={() => setAutomationsOpen(false)}
         />
@@ -2373,6 +2557,69 @@ export default function App() {
           onClose={() => setAiModalOpen(false)}
         />
       )}
+
+      {templatesOpen && (
+        <TemplatesModal
+          onSelectTemplate={(newTbl) => {
+            commit((prev) => ({
+              ...prev,
+              activeTableId: newTbl.id,
+              tables: [...prev.tables, newTbl],
+              activityLogs: appendLog(
+                prev,
+                '模板建表',
+                `从模板创建数据表「${newTbl.name}」`,
+                newTbl.id
+              ),
+            }));
+            setSelectedRecordIds(new Set());
+            setDetailRecordId(null);
+            showToast(`已从模板创建「${newTbl.name}」`);
+          }}
+          onClose={() => setTemplatesOpen(false)}
+        />
+      )}
+
+      {findReplaceOpen && (
+        <FindReplaceModal
+          fields={orderedFields}
+          records={activeTable.records}
+          onBatchUpdateCells={handleBatchUpdateCells}
+          onClose={() => setFindReplaceOpen(false)}
+        />
+      )}
+
+      {aiRecordOpen && (
+        <AITextToRecordModal
+          tableName={activeTable.name}
+          fields={orderedFields}
+          onInsertRecord={(vals) => {
+            handleAddRecord(vals);
+            showToast('已通过 AI 提取并新增记录');
+          }}
+          onClose={() => setAiRecordOpen(false)}
+        />
+      )}
+
+      {nlQueryOpen && (
+        <NLQueryModal
+          tableName={activeTable.name}
+          fields={orderedFields}
+          records={derivedRecords}
+          members={base.members}
+          allTables={base.tables}
+          onApplyRules={(filters, sorts) => {
+            updateActiveView({
+              ...(filters.length > 0 ? { filters } : {}),
+              ...(sorts.length > 0 ? { sorts } : {}),
+            });
+            showToast('已应用 AI 生成的筛选与排序规则');
+          }}
+          onClose={() => setNlQueryOpen(false)}
+        />
+      )}
+
+      <OfflineIndicator />
 
       {/* Subtle Toast Feedback */}
       {toast && (

@@ -6,6 +6,10 @@ CREATE TABLE IF NOT EXISTS public.bitable_bases (
   title TEXT NOT NULL,
   is_starred BOOLEAN NOT NULL DEFAULT FALSE,
   active_table_id TEXT NOT NULL,
+  trash_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  activity_logs_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  automations_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  inbound_token TEXT,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -38,6 +42,14 @@ CREATE TABLE IF NOT EXISTS public.bitable_fields (
   options JSONB,
   number_format TEXT,
   description TEXT,
+  relation_table_id TEXT,
+  relation_bidirectional BOOLEAN NOT NULL DEFAULT FALSE,
+  reverse_field_id TEXT,
+  lookup_relation_field_id TEXT,
+  lookup_target_field_id TEXT,
+  lookup_mode TEXT,
+  formula TEXT,
+  ai_config JSONB,
   sort_order INTEGER NOT NULL DEFAULT 0
 );
 
@@ -54,6 +66,7 @@ CREATE TABLE IF NOT EXISTS public.bitable_records (
   id TEXT PRIMARY KEY,
   table_id TEXT NOT NULL REFERENCES public.bitable_tables(id) ON DELETE CASCADE,
   "values" JSONB NOT NULL DEFAULT '{}'::jsonb,
+  parent_id TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -82,3 +95,18 @@ ALTER TABLE public.bitable_fields ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.bitable_views ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.bitable_records ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.bitable_comments ENABLE ROW LEVEL SECURITY;
+
+-- 已有旧库增量迁移参考：
+-- ALTER TABLE public.bitable_bases ADD COLUMN IF NOT EXISTS trash_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+-- ALTER TABLE public.bitable_bases ADD COLUMN IF NOT EXISTS activity_logs_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+-- ALTER TABLE public.bitable_bases ADD COLUMN IF NOT EXISTS automations_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+-- ALTER TABLE public.bitable_bases ADD COLUMN IF NOT EXISTS inbound_token TEXT;
+-- ALTER TABLE public.bitable_fields ADD COLUMN IF NOT EXISTS relation_table_id TEXT;
+-- ALTER TABLE public.bitable_fields ADD COLUMN IF NOT EXISTS relation_bidirectional BOOLEAN NOT NULL DEFAULT FALSE;
+-- ALTER TABLE public.bitable_fields ADD COLUMN IF NOT EXISTS reverse_field_id TEXT;
+-- ALTER TABLE public.bitable_fields ADD COLUMN IF NOT EXISTS lookup_relation_field_id TEXT;
+-- ALTER TABLE public.bitable_fields ADD COLUMN IF NOT EXISTS lookup_target_field_id TEXT;
+-- ALTER TABLE public.bitable_fields ADD COLUMN IF NOT EXISTS lookup_mode TEXT;
+-- ALTER TABLE public.bitable_fields ADD COLUMN IF NOT EXISTS formula TEXT;
+-- ALTER TABLE public.bitable_fields ADD COLUMN IF NOT EXISTS ai_config JSONB;
+-- ALTER TABLE public.bitable_records ADD COLUMN IF NOT EXISTS parent_id TEXT;

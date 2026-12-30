@@ -483,3 +483,209 @@ export async function generateTableFromPrompt(
     activeViewId: gridViewId,
   };
 }
+
+const VALID_FILTER_OPERATORS = new Set([
+  'contains',
+  'notContains',
+  'equals',
+  'notEquals',
+  'isEmpty',
+  'isNotEmpty',
+  'gt',
+  'lt',
+]);
+
+function coerceExtractedValue(
+  field: FieldSchema,
+  rawVal: unknown
+): string | number | boolean | string[] | null {
+  if (rawVal === undefined || rawVal === null || rawVal === '') {
+    if (field.type === 'checkbox') return false;
+    return null;
+  }
+  if (field.type === 'select') {
+    const opts = field.options ?? [];
+    const s = String(rawVal).trim();
+    const matched = opts.find((o) => o.label === s || o.id === s || o.label.includes(s) || s.includes(o.label));
+    return matched ? matched.id : null;
+  }
+  if (field.type === 'multiSelect') {
+    const opts = field.options ?? [];
+    const arr = Array.isArray(rawVal)
+      ? rawVal
+      : String(rawVal)
+          .split(/[,，、;；]/)
+          .map((x) => x.trim())
+          .filter(Boolean);
+    const ids = arr
+      .map((lbl) => opts.find((o) => o.label === String(lbl).trim() || o.id === String(lbl).trim())?.id)
+      .filter((x): x is string => Boolean(x));
+    return ids;
+  }
+  if (field.type === 'number' || field.type === 'rating' || field.type === 'progress') {
+    const cleaned = typeof rawVal === 'string' ? rawVal.replace(/[^\d.-]/g, '') : rawVal;
+    const num = Number(cleaned);
+    if (!Number.isFinite(num)) return null;
+    if (field.type === 'rating') return Math.max(0, Math.min(5, Math.round(num)));
+    if (field.type === 'progress') return Math.max(0, Math.min(100, Math.round(num)));
+    return num;
+  }
+  if (field.type === 'checkbox') {
+    if (typeof rawVal === 'boolean') return rawVal;
+    const s = String(rawVal).trim().toLowerCase();
+    return s === 'true' || s === '1' || s === '是' || s === '已完成' || s === 'yes';
+  }
+  if (field.type === 'date') {
+    const s = String(rawVal).trim();
+    const m = s.match(/(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})/);
+    if (m) {
+      return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+    }
+    return s.slice(0, 10);
+  }
+  return String(rawVal).trim();
+}
+
+export async function extractRecordFromText(params: {
+  text: string;
+  fields: FieldSchema[];
+}): Promise<{ values: Record<string, string | number | boolean | string[] | null> }> {
+  const editableFields = params.fields.filter(
+    (f) =>
+      f.type !== 'formula' &&
+      f.type !== 'lookup' &&
+      f.type !== 'autoNumber' &&
+      f.type !== 'createdAt' &&
+      f.type !== 'updatedAt' &&
+      f.type !== 'attachment' &&
+      f.type !== 'ai' &&
+      f.type !== 'relation' &&
+      f.type !== 'owner' &&
+      f.type !== 'dateRange'
+  );
+
+  const schemaDesc = editableFields.map((f) => {
+    const base: Record<string, unknown> = { id: f.id, name: f.name, type: f.type };
+    if (f.options?.length) base.options = f.options.map((o) => o.label);
+    return base;
+  });
+
+  const todayStr = new Date().toISOString().slice(0, 10);
+  const sys = `你是多维表格智能录表助手。请从用户粘贴的文本中提取结构化字段值，只输出纯 JSON 对象（不要解释、不要代码块），键必须使用给定的字段 id。
+今天日期：${todayStr}
+可用字段 schema：
+${JSON.stringify(schemaDesc, null, 2)}
+规则：
+1. 若文本未提及某字段，请省略或填 null，不要臆造。
+2. select 填匹配的 option label，multiSelect 填 option label 数组。
+3. date 严格使用 YYYY-MM-DD 格式。
+4. number/rating/progress 填数字，checkbox 填布尔值。`;
+
+  const raw = await callChatCompletion(sys, params.text.slice(0, 6000), {
+    temperature: 0.1,
+    maxTokens: 1024,
+  });
+
+  const parsed = extractJsonObject(raw);
+  if (!parsed) {
+    throw new AIConfigError('AI 返回内容无法解析为合法 JSON，请精简文本后重试。', 502);
+  }
+
+  const values: Record<string, string | number | boolean | string[] | null> = {};
+  for (const field of editableFields) {
+    const candidate = parsed[field.id] !== undefined ? parsed[field.id] : parsed[field.name];
+    if (candidate === undefined) continue;
+    const coerced = coerceExtractedValue(field, candidate);
+    if (coerced !== null) {
+      values[field.id] = coerced;
+    }
+  }
+
+  return { values };
+}
+
+export async function queryTableWithNaturalLanguage(params: {
+  question: string;
+  fields: FieldSchema[];
+  sampleRecords: Array<Record<string, unknown>>;
+}): Promise<{
+  answer: string;
+  filters: Array<{ id: string; fieldId: string; operator: string; value: string }>;
+  sorts: Array<{ id: string; fieldId: string; direction: 'asc' | 'desc' }>;
+}> {
+  const fieldMeta = params.fields.map((f) => ({
+    id: f.id,
+    name: f.name,
+    type: f.type,
+    ...(f.options?.length ? { options: f.options.map((o) => ({ id: o.id, label: o.label })) } : {}),
+  }));
+
+  const sys = `你是多维表格自然语言查询与分析助手。根据字段定义与记录摘要回答用户问题，并在适合时给出可一键应用的筛选(filters)与排序(sorts)规则。
+必须只输出纯 JSON 对象（不要代码块、不要额外文字）：
+{
+  "answer": "用 1-3 句精炼中文直接回答用户问题或统计结论",
+  "filters": [
+    { "fieldId": "字段id", "operator": "contains|notContains|equals|notEquals|isEmpty|isNotEmpty|gt|lt", "value": "字符串值" }
+  ],
+  "sorts": [
+    { "fieldId": "字段id", "direction": "asc|desc" }
+  ]
+}
+注意：select 字段筛选 value 必须使用对应 option 的 id；若无需筛选或排序，返回空数组 []。`;
+
+  const user = [
+    `用户问题：${params.question.slice(0, 600)}`,
+    '',
+    `字段定义：${JSON.stringify(fieldMeta)}`,
+    '',
+    `记录摘要（共 ${params.sampleRecords.length} 条）：`,
+    JSON.stringify(params.sampleRecords.slice(0, 80)),
+  ].join('\n');
+
+  const raw = await callChatCompletion(sys, user, {
+    temperature: 0.2,
+    maxTokens: 1024,
+  });
+
+  const parsed = extractJsonObject(raw);
+  if (!parsed) {
+    return { answer: raw.slice(0, 500), filters: [], sorts: [] };
+  }
+
+  const fieldIdSet = new Set(params.fields.map((f) => f.id));
+  const rawFilters = Array.isArray(parsed.filters) ? parsed.filters : [];
+  const filters = rawFilters
+    .filter((f): f is Record<string, unknown> => Boolean(f && typeof f === 'object'))
+    .filter(
+      (f) =>
+        typeof f.fieldId === 'string' &&
+        fieldIdSet.has(f.fieldId) &&
+        typeof f.operator === 'string' &&
+        VALID_FILTER_OPERATORS.has(f.operator)
+    )
+    .slice(0, 6)
+    .map((f) => ({
+      id: makeId('flt'),
+      fieldId: String(f.fieldId),
+      operator: String(f.operator),
+      value: f.value !== undefined && f.value !== null ? String(f.value) : '',
+    }));
+
+  const rawSorts = Array.isArray(parsed.sorts) ? parsed.sorts : [];
+  const sorts = rawSorts
+    .filter((s): s is Record<string, unknown> => Boolean(s && typeof s === 'object'))
+    .filter((s) => typeof s.fieldId === 'string' && fieldIdSet.has(s.fieldId))
+    .slice(0, 3)
+    .map((s) => ({
+      id: makeId('srt'),
+      fieldId: String(s.fieldId),
+      direction: s.direction === 'desc' ? ('desc' as const) : ('asc' as const),
+    }));
+
+  const answer =
+    typeof parsed.answer === 'string' && parsed.answer.trim()
+      ? parsed.answer.trim()
+      : '已为你生成对应的筛选与排序建议。';
+
+  return { answer, filters, sorts };
+}

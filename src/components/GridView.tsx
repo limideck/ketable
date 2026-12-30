@@ -29,6 +29,7 @@ import { AGGREGATION_LABELS, OPTION_COLOR_MAP } from '../types';
 import {
   computeAggregation,
   getAllowedAggregations,
+  getDisplayText,
   isEmptyCell,
   matchFilter,
 } from '../utils/tableEngine';
@@ -78,6 +79,109 @@ function flattenHierarchy(
   return out;
 }
 
+function addDaysISO(iso: string, delta: number): string {
+  const m = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return iso;
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  dt.setUTCDate(dt.getUTCDate() + delta);
+  const y = dt.getUTCFullYear();
+  const mo = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  return `${y}-${mo}-${d}`;
+}
+
+function computeAutofillValue(
+  sourceVal: CellValue,
+  field: FieldSchema,
+  stepDelta: number
+): CellValue {
+  if (stepDelta === 0) return sourceVal;
+  if (field.type === 'date' && typeof sourceVal === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(sourceVal)) {
+    return addDaysISO(sourceVal, stepDelta);
+  }
+  if (typeof sourceVal === 'string' && field.type === 'text') {
+    const match = sourceVal.match(/^(.*?)(\d+)(\D*)$/);
+    if (match) {
+      const [, prefix, numStr, suffix] = match;
+      const nextNum = Math.max(0, Number(numStr) + stepDelta);
+      const padded =
+        numStr.length > 1 && numStr.startsWith('0')
+          ? String(nextNum).padStart(numStr.length, '0')
+          : String(nextNum);
+      return `${prefix}${padded}${suffix}`;
+    }
+  }
+  if (Array.isArray(sourceVal)) {
+    return structuredClone(sourceVal);
+  }
+  return sourceVal;
+}
+
+function parseTSVValue(
+  rawText: string,
+  field: FieldSchema,
+  members: TeamMember[]
+): CellValue {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    if (field.type === 'checkbox') return false;
+    if (field.type === 'multiSelect') return [];
+    if (field.type === 'number' || field.type === 'rating' || field.type === 'progress') return null;
+    return '';
+  }
+  if (field.type === 'number') {
+    const n = Number(trimmed.replace(/[,¥%\s]/g, ''));
+    return Number.isFinite(n) ? n : null;
+  }
+  if (field.type === 'rating') {
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? Math.max(0, Math.min(5, Math.round(n))) : 0;
+  }
+  if (field.type === 'progress') {
+    const n = Number(trimmed.replace(/%/g, ''));
+    return Number.isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : 0;
+  }
+  if (field.type === 'checkbox') {
+    const lower = trimmed.toLowerCase();
+    return lower === 'true' || lower === '1' || lower === '是' || lower === '✓' || lower === 'yes';
+  }
+  if (field.type === 'select') {
+    const opt = field.options?.find((o) => o.label === trimmed || o.id === trimmed);
+    return opt ? opt.id : null;
+  }
+  if (field.type === 'multiSelect') {
+    const parts = trimmed.split(/[,，、;；]/).map((s) => s.trim()).filter(Boolean);
+    return parts
+      .map((p) => field.options?.find((o) => o.label === p || o.id === p)?.id)
+      .filter((x): x is string => Boolean(x));
+  }
+  if (field.type === 'owner') {
+    const mem = members.find((m) => m.name === trimmed || m.id === trimmed);
+    return mem ? mem.id : null;
+  }
+  if (field.type === 'date') {
+    const m = trimmed.match(/(\d{4})[-/年](\d{1,2})[-/月](\d{1,2})/);
+    if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+    return trimmed.slice(0, 10);
+  }
+  return trimmed;
+}
+
+const VIRTUAL_THRESHOLD = 60;
+const VIRTUAL_OVERSCAN = 10;
+
+const BATCH_EXCLUDED_TYPES = new Set<FieldSchema['type']>([
+  'formula',
+  'lookup',
+  'autoNumber',
+  'createdAt',
+  'updatedAt',
+  'attachment',
+  'ai',
+  'dateRange',
+  'relation',
+]);
+
 interface GridViewProps {
   fields: FieldSchema[];
   visibleFields: FieldSchema[];
@@ -92,6 +196,9 @@ interface GridViewProps {
   onToggleSelectAll: () => void;
   onClearSelection: () => void;
   onUpdateCell: (recordId: string, fieldId: string, value: CellValue) => void;
+  onBatchUpdateCells?: (
+    updates: Array<{ recordId: string; fieldId: string; value: CellValue }>
+  ) => void;
   onAddRecord: (preset?: Record<string, CellValue>) => void;
   onDeleteRecords: (ids: string[]) => void;
   onDuplicateRecords: (ids: string[]) => void;
@@ -127,6 +234,7 @@ export function GridView({
   onToggleSelectAll,
   onClearSelection,
   onUpdateCell,
+  onBatchUpdateCells,
   onAddRecord,
   onDeleteRecords,
   onDuplicateRecords,
@@ -155,7 +263,32 @@ export function GridView({
   const [dragOverRowId, setDragOverRowId] = useState<string | null>(null);
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
   const [collapsedParents, setCollapsedParents] = useState<Set<string>>(new Set());
-  const [batchStatusOpen, setBatchStatusOpen] = useState(false);
+  const [batchEditOpen, setBatchEditOpen] = useState(false);
+  const [batchFieldId, setBatchFieldId] = useState<string>('');
+  const [batchInputValue, setBatchInputValue] = useState<string>('');
+
+  // Multi-cell range selection (flat / ungrouped mode)
+  const [rangeAnchor, setRangeAnchor] = useState<{ rowIdx: number; colIdx: number } | null>(null);
+  const [rangeFocus, setRangeFocus] = useState<{ rowIdx: number; colIdx: number } | null>(null);
+  const isSelectingRangeRef = useRef(false);
+
+  // Excel Fill Handle drag state
+  const [fillDrag, setFillDrag] = useState<{
+    fieldId: string;
+    sourceRowIdx: number;
+    currentRowIdx: number;
+  } | null>(null);
+  const fillDragRef = useRef<{
+    fieldId: string;
+    sourceRowIdx: number;
+    currentRowIdx: number;
+  } | null>(null);
+
+  // Virtual scroll state
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
+  const [viewportHeight, setViewportHeight] = useState(640);
+  const [copyToast, setCopyToast] = useState<string | null>(null);
 
   const toggleParentCollapse = (id: string) => {
     setCollapsedParents((prev) => {
@@ -202,6 +335,226 @@ export function GridView({
   const groupField = view.groupByFieldId
     ? fields.find((f) => f.id === view.groupByFieldId)
     : undefined;
+
+  const flatRows = useMemo(
+    () => (groupField ? [] : flattenHierarchy(records, collapsedParents)),
+    [groupField, records, collapsedParents]
+  );
+
+  const isVirtualized = !groupField && flatRows.length > VIRTUAL_THRESHOLD;
+  const virtualStart = isVirtualized
+    ? Math.max(0, Math.floor(scrollTop / rowHeightPx) - VIRTUAL_OVERSCAN)
+    : 0;
+  const virtualEnd = isVirtualized
+    ? Math.min(
+        flatRows.length,
+        Math.ceil((scrollTop + viewportHeight) / rowHeightPx) + VIRTUAL_OVERSCAN
+      )
+    : flatRows.length;
+
+  const applyBatchUpdates = (
+    updates: Array<{ recordId: string; fieldId: string; value: CellValue }>
+  ) => {
+    if (updates.length === 0) return;
+    if (onBatchUpdateCells) {
+      onBatchUpdateCells(updates);
+    } else {
+      for (const u of updates) onUpdateCell(u.recordId, u.fieldId, u.value);
+    }
+  };
+
+  const selectionBounds = useMemo(() => {
+    if (!rangeAnchor || !rangeFocus || groupField) return null;
+    return {
+      minR: Math.min(rangeAnchor.rowIdx, rangeFocus.rowIdx),
+      maxR: Math.max(rangeAnchor.rowIdx, rangeFocus.rowIdx),
+      minC: Math.min(rangeAnchor.colIdx, rangeFocus.colIdx),
+      maxC: Math.max(rangeAnchor.colIdx, rangeFocus.colIdx),
+    };
+  }, [rangeAnchor, rangeFocus, groupField]);
+
+  const showTransientHint = (msg: string) => {
+    setCopyToast(msg);
+    window.setTimeout(() => {
+      setCopyToast((prev) => (prev === msg ? null : prev));
+    }, 1600);
+  };
+
+  const startFillHandleDrag = (
+    e: React.MouseEvent,
+    field: FieldSchema,
+    sourceRowIdx: number
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (READONLY_TYPES.has(field.type) || groupField) return;
+    const initial = { fieldId: field.id, sourceRowIdx, currentRowIdx: sourceRowIdx };
+    fillDragRef.current = initial;
+    setFillDrag(initial);
+
+    const onMove = (ev: MouseEvent) => {
+      if (!fillDragRef.current) return;
+      const el = document.elementFromPoint(ev.clientX, ev.clientY);
+      const rowEl = el?.closest('[data-grid-row]') as HTMLElement | null;
+      if (rowEl && rowEl.dataset.gridRow !== undefined) {
+        const nextIdx = Number(rowEl.dataset.gridRow);
+        if (Number.isInteger(nextIdx) && nextIdx >= 0 && nextIdx < flatRows.length) {
+          const updated = { ...fillDragRef.current, currentRowIdx: nextIdx };
+          fillDragRef.current = updated;
+          setFillDrag(updated);
+        }
+      }
+    };
+
+    const onUp = () => {
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+      document.body.style.cursor = '';
+      const fd = fillDragRef.current;
+      fillDragRef.current = null;
+      setFillDrag(null);
+      if (!fd || fd.currentRowIdx === fd.sourceRowIdx) return;
+
+      const srcRow = flatRows[fd.sourceRowIdx]?.record;
+      const targetField = fieldById.get(fd.fieldId);
+      if (!srcRow || !targetField) return;
+      const srcVal = srcRow.values[targetField.id];
+      const updates: Array<{ recordId: string; fieldId: string; value: CellValue }> = [];
+
+      const step = fd.currentRowIdx > fd.sourceRowIdx ? 1 : -1;
+      for (
+        let r = fd.sourceRowIdx + step;
+        step > 0 ? r <= fd.currentRowIdx : r >= fd.currentRowIdx;
+        r += step
+      ) {
+        const targetRec = flatRows[r]?.record;
+        if (!targetRec) continue;
+        const delta = r - fd.sourceRowIdx;
+        updates.push({
+          recordId: targetRec.id,
+          fieldId: targetField.id,
+          value: computeAutofillValue(srcVal, targetField, delta),
+        });
+      }
+      if (updates.length > 0) {
+        applyBatchUpdates(updates);
+        const colIdx = visibleFields.findIndex((f) => f.id === targetField.id);
+        if (colIdx >= 0) {
+          setRangeAnchor({ rowIdx: fd.sourceRowIdx, colIdx });
+          setRangeFocus({ rowIdx: fd.currentRowIdx, colIdx });
+        }
+        showTransientHint(`已自动填充 ${updates.length} 个单元格`);
+      }
+    };
+
+    document.body.style.cursor = 'crosshair';
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+  };
+
+  const handleRangeCopy = async () => {
+    if (!selectionBounds) {
+      if (!activeCell) return;
+      const rec = records.find((r) => r.id === activeCell.recordId);
+      const fld = fieldById.get(activeCell.fieldId);
+      if (!rec || !fld) return;
+      const text = getDisplayText(rec.values[fld.id], fld, members, allTables);
+      await navigator.clipboard?.writeText(text).catch(() => {});
+      showTransientHint('已复制单元格内容');
+      return;
+    }
+    const lines: string[] = [];
+    for (let r = selectionBounds.minR; r <= selectionBounds.maxR; r++) {
+      const rec = flatRows[r]?.record;
+      if (!rec) continue;
+      const cols: string[] = [];
+      for (let c = selectionBounds.minC; c <= selectionBounds.maxC; c++) {
+        const fld = visibleFields[c];
+        if (!fld) continue;
+        cols.push(
+          getDisplayText(rec.values[fld.id], fld, members, allTables).replace(/[\t\r\n]+/g, ' ')
+        );
+      }
+      lines.push(cols.join('\t'));
+    }
+    if (lines.length > 0) {
+      await navigator.clipboard?.writeText(lines.join('\n')).catch(() => {});
+      showTransientHint(`已复制 ${lines.length} 行数据`);
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent) => {
+    const tag = (e.target as HTMLElement)?.tagName;
+    if (editingCell || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if (groupField || !activeCell) return;
+    const text = e.clipboardData?.getData('text/plain');
+    if (!text) return;
+
+    const startRowIdx = selectionBounds
+      ? selectionBounds.minR
+      : flatRows.findIndex((x) => x.record.id === activeCell.recordId);
+    const startColIdx = selectionBounds
+      ? selectionBounds.minC
+      : visibleFields.findIndex((f) => f.id === activeCell.fieldId);
+    if (startRowIdx < 0 || startColIdx < 0) return;
+
+    e.preventDefault();
+    const matrix = text
+      .replace(/\r\n/g, '\n')
+      .replace(/\r/g, '\n')
+      .split('\n')
+      .filter((line, idx, arr) => !(idx === arr.length - 1 && line === ''))
+      .map((line) => line.split('\t'));
+
+    const updates: Array<{ recordId: string; fieldId: string; value: CellValue }> = [];
+    for (let dr = 0; dr < matrix.length; dr++) {
+      const targetRow = flatRows[startRowIdx + dr]?.record;
+      if (!targetRow) break;
+      for (let dc = 0; dc < matrix[dr].length; dc++) {
+        const targetField = visibleFields[startColIdx + dc];
+        if (!targetField || READONLY_TYPES.has(targetField.type)) continue;
+        updates.push({
+          recordId: targetRow.id,
+          fieldId: targetField.id,
+          value: parseTSVValue(matrix[dr][dc], targetField, members),
+        });
+      }
+    }
+    if (updates.length > 0) {
+      applyBatchUpdates(updates);
+      showTransientHint(`已粘贴填充 ${updates.length} 个单元格`);
+    }
+  };
+
+  const handleClearSelectionCells = () => {
+    if (groupField) return;
+    const updates: Array<{ recordId: string; fieldId: string; value: CellValue }> = [];
+    if (selectionBounds) {
+      for (let r = selectionBounds.minR; r <= selectionBounds.maxR; r++) {
+        const rec = flatRows[r]?.record;
+        if (!rec) continue;
+        for (let c = selectionBounds.minC; c <= selectionBounds.maxC; c++) {
+          const fld = visibleFields[c];
+          if (!fld || READONLY_TYPES.has(fld.type)) continue;
+          updates.push({
+            recordId: rec.id,
+            fieldId: fld.id,
+            value: fld.type === 'checkbox' ? false : fld.type === 'multiSelect' ? [] : fld.type === 'number' || fld.type === 'rating' || fld.type === 'progress' ? null : '',
+          });
+        }
+      }
+    } else if (activeCell) {
+      const fld = fieldById.get(activeCell.fieldId);
+      if (fld && !READONLY_TYPES.has(fld.type)) {
+        updates.push({
+          recordId: activeCell.recordId,
+          fieldId: fld.id,
+          value: fld.type === 'checkbox' ? false : fld.type === 'multiSelect' ? [] : fld.type === 'number' || fld.type === 'rating' || fld.type === 'progress' ? null : '',
+        });
+      }
+    }
+    if (updates.length > 0) applyBatchUpdates(updates);
+  };
 
   const groupedSections = useMemo(() => {
     if (!groupField) {
@@ -328,7 +681,14 @@ export function GridView({
   const allSelected =
     records.length > 0 && records.every((r) => selectedRecordIds.has(r.id));
 
-  const firstSelectField = fields.find((f) => f.type === 'select');
+  const editableBatchFields = useMemo(
+    () => fields.filter((f) => !BATCH_EXCLUDED_TYPES.has(f.type)),
+    [fields]
+  );
+  const activeBatchField =
+    editableBatchFields.find((f) => f.id === batchFieldId) ??
+    editableBatchFields.find((f) => f.type === 'select') ??
+    editableBatchFields[0];
 
   const handleCellKeyDown = (
     e: React.KeyboardEvent,
@@ -338,6 +698,24 @@ export function GridView({
     field: FieldSchema
   ) => {
     if (editingCell) return;
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+      e.preventDefault();
+      void handleRangeCopy();
+      return;
+    }
+
+    if (e.key === 'Escape') {
+      setRangeAnchor(null);
+      setRangeFocus(null);
+      return;
+    }
+
+    if (e.key === 'Delete' || e.key === 'Backspace') {
+      e.preventDefault();
+      handleClearSelectionCells();
+      return;
+    }
 
     if (e.key === 'Enter') {
       e.preventDefault();
@@ -354,21 +732,31 @@ export function GridView({
       if (fieldIdx < visibleFields.length - 1) {
         e.preventDefault();
         setActiveCell({ recordId: record.id, fieldId: visibleFields[fieldIdx + 1].id });
+        setRangeAnchor({ rowIdx: recordIdx, colIdx: fieldIdx + 1 });
+        setRangeFocus({ rowIdx: recordIdx, colIdx: fieldIdx + 1 });
       }
     } else if (e.key === 'ArrowLeft') {
       if (fieldIdx > 0) {
         e.preventDefault();
         setActiveCell({ recordId: record.id, fieldId: visibleFields[fieldIdx - 1].id });
+        setRangeAnchor({ rowIdx: recordIdx, colIdx: fieldIdx - 1 });
+        setRangeFocus({ rowIdx: recordIdx, colIdx: fieldIdx - 1 });
       }
     } else if (e.key === 'ArrowDown') {
-      if (recordIdx < records.length - 1) {
+      const targetList = groupField ? records : flatRows.map((x) => x.record);
+      if (recordIdx < targetList.length - 1) {
         e.preventDefault();
-        setActiveCell({ recordId: records[recordIdx + 1].id, fieldId: field.id });
+        setActiveCell({ recordId: targetList[recordIdx + 1].id, fieldId: field.id });
+        setRangeAnchor({ rowIdx: recordIdx + 1, colIdx: fieldIdx });
+        setRangeFocus({ rowIdx: recordIdx + 1, colIdx: fieldIdx });
       }
     } else if (e.key === 'ArrowUp') {
+      const targetList = groupField ? records : flatRows.map((x) => x.record);
       if (recordIdx > 0) {
         e.preventDefault();
-        setActiveCell({ recordId: records[recordIdx - 1].id, fieldId: field.id });
+        setActiveCell({ recordId: targetList[recordIdx - 1].id, fieldId: field.id });
+        setRangeAnchor({ rowIdx: recordIdx - 1, colIdx: fieldIdx });
+        setRangeFocus({ rowIdx: recordIdx - 1, colIdx: fieldIdx });
       }
     }
   };
@@ -390,13 +778,29 @@ export function GridView({
   return (
     <div
       className="relative flex-1 flex flex-col min-h-0 bg-white overflow-hidden"
+      onPaste={handlePaste}
+      onMouseUp={() => {
+        isSelectingRangeRef.current = false;
+      }}
       onClick={() => {
         setHeaderMenuFieldId(null);
         setAggMenuFieldId(null);
       }}
     >
       {/* Scrollable grid canvas */}
-      <div className="flex-1 overflow-auto relative">
+      <div
+        ref={scrollContainerRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          if (!groupField && flatRows.length > VIRTUAL_THRESHOLD) {
+            setScrollTop(el.scrollTop);
+            if (el.clientHeight > 0 && el.clientHeight !== viewportHeight) {
+              setViewportHeight(el.clientHeight);
+            }
+          }
+        }}
+        className="flex-1 overflow-auto relative"
+      >
         <div style={{ minWidth: totalContentWidth }} className="flex flex-col min-h-full">
           {/* Header Row */}
           <div className="sticky top-0 z-30 flex items-stretch bg-[#F7F8FA] border-b border-[#DEE0E3] select-none h-[36px]">
@@ -648,26 +1052,39 @@ export function GridView({
                       </div>
                     )}
 
-                    {!isCollapsed &&
-                      (groupField
-                        ? section.records.map((r) => ({ record: r, depth: 0, childCount: 0 }))
-                        : flattenHierarchy(section.records, collapsedParents)
-                      ).map(({ record, depth, childCount }) => {
-                        const currentRowIdx = globalRowIndex++;
-                        const isSelected = selectedRecordIds.has(record.id);
-                        const rowBg = getRowHighlightBg(record);
-                        const canDragRow = Boolean(onReorderRecords) && !groupField && view.sorts.length === 0;
-                        const isRowDragOver = dragOverRowId === record.id && dragRowId !== record.id;
+                    {!isCollapsed && (
+                      <>
+                        {isVirtualized && virtualStart > 0 && (
+                          <div style={{ height: virtualStart * rowHeightPx }} />
+                        )}
+                        {(groupField
+                          ? section.records.map((r, i) => ({
+                              record: r,
+                              depth: 0,
+                              childCount: 0,
+                              flatIdx: i,
+                            }))
+                          : flatRows.slice(virtualStart, virtualEnd).map((item, i) => ({
+                              ...item,
+                              flatIdx: virtualStart + i,
+                            }))
+                        ).map(({ record, depth, childCount, flatIdx }) => {
+                          const currentRowIdx = groupField ? globalRowIndex++ : flatIdx;
+                          const isSelected = selectedRecordIds.has(record.id);
+                          const rowBg = getRowHighlightBg(record);
+                          const canDragRow = Boolean(onReorderRecords) && !groupField && view.sorts.length === 0;
+                          const isRowDragOver = dragOverRowId === record.id && dragRowId !== record.id;
 
-                        return (
-                          <div
-                            key={record.id}
-                            draggable={canDragRow}
-                            onDragStart={(e) => {
-                              if (!canDragRow) return;
-                              setDragRowId(record.id);
-                              e.dataTransfer.effectAllowed = 'move';
-                            }}
+                          return (
+                            <div
+                              key={record.id}
+                              data-grid-row={groupField ? undefined : flatIdx}
+                              draggable={canDragRow && !fillDrag}
+                              onDragStart={(e) => {
+                                if (!canDragRow || fillDrag) return;
+                                setDragRowId(record.id);
+                                e.dataTransfer.effectAllowed = 'move';
+                              }}
                             onDragOver={(e) => {
                               if (!dragRowId || dragRowId === record.id) return;
                               e.preventDefault();
@@ -759,6 +1176,41 @@ export function GridView({
                                 field.type === 'relation' ||
                                 field.type === 'longText';
                               const aiKey = `${record.id}:${field.id}`;
+                              const inRange =
+                                Boolean(selectionBounds) &&
+                                !groupField &&
+                                currentRowIdx >= selectionBounds!.minR &&
+                                currentRowIdx <= selectionBounds!.maxR &&
+                                fieldIdx >= selectionBounds!.minC &&
+                                fieldIdx <= selectionBounds!.maxC;
+                              const isMultiRange =
+                                inRange &&
+                                selectionBounds &&
+                                (selectionBounds.minR !== selectionBounds.maxR ||
+                                  selectionBounds.minC !== selectionBounds.maxC);
+                              const inFillPreview =
+                                Boolean(fillDrag) &&
+                                !groupField &&
+                                fillDrag!.fieldId === field.id &&
+                                ((fillDrag!.currentRowIdx > fillDrag!.sourceRowIdx &&
+                                  currentRowIdx > fillDrag!.sourceRowIdx &&
+                                  currentRowIdx <= fillDrag!.currentRowIdx) ||
+                                  (fillDrag!.currentRowIdx < fillDrag!.sourceRowIdx &&
+                                    currentRowIdx < fillDrag!.sourceRowIdx &&
+                                    currentRowIdx >= fillDrag!.currentRowIdx));
+                              const showFillHandle =
+                                isActive &&
+                                !isEditing &&
+                                !isReadOnly &&
+                                !groupField &&
+                                !isPopoverEditor &&
+                                field.type !== 'checkbox';
+                              const showPopoverFillHandle =
+                                isActive &&
+                                !isEditing &&
+                                !isReadOnly &&
+                                !groupField &&
+                                (isPopoverEditor || field.type === 'checkbox');
 
                               return (
                                 <div
@@ -768,11 +1220,28 @@ export function GridView({
                                     width: field.width,
                                     left: isFrozen ? INDEX_COL_WIDTH : undefined,
                                   }}
+                                  onMouseDown={(e) => {
+                                    if (groupField || e.button !== 0) return;
+                                    if (e.shiftKey && rangeAnchor) {
+                                      e.preventDefault();
+                                      setRangeFocus({ rowIdx: currentRowIdx, colIdx: fieldIdx });
+                                      return;
+                                    }
+                                    isSelectingRangeRef.current = true;
+                                    setRangeAnchor({ rowIdx: currentRowIdx, colIdx: fieldIdx });
+                                    setRangeFocus({ rowIdx: currentRowIdx, colIdx: fieldIdx });
+                                  }}
+                                  onMouseEnter={() => {
+                                    if (isSelectingRangeRef.current && !groupField && !fillDrag) {
+                                      setRangeFocus({ rowIdx: currentRowIdx, colIdx: fieldIdx });
+                                    }
+                                  }}
                                   onClick={(e) => {
                                     e.stopPropagation();
                                     setHeaderMenuFieldId(null);
                                     setAggMenuFieldId(null);
                                     setActiveCell({ recordId: record.id, fieldId: field.id });
+                                    if (e.shiftKey && rangeAnchor && !groupField) return;
                                     if (isReadOnly || field.type === 'rating') return;
                                     if (field.type === 'checkbox') {
                                       onUpdateCell(
@@ -792,7 +1261,7 @@ export function GridView({
                                   onKeyDown={(e) =>
                                     handleCellKeyDown(e, currentRowIdx, fieldIdx, record, field)
                                   }
-                                  className={`relative shrink-0 flex items-center border-r border-[#EBEDF0] outline-none ${
+                                  className={`relative shrink-0 flex items-center border-r border-[#EBEDF0] outline-none select-none ${
                                     isReadOnly
                                       ? `cursor-default ${cellBg || 'bg-[#FAFBFD]'}`
                                       : `cursor-cell ${cellBg}`
@@ -803,6 +1272,12 @@ export function GridView({
                                             ? 'bg-[#EEF4FF]'
                                             : cellBg || rowBg || 'bg-white group-hover:bg-[#F7F9FC]'
                                         }`
+                                      : ''
+                                  } ${
+                                    isMultiRange ? 'bg-[#3370FF]/[0.08]' : ''
+                                  } ${
+                                    inFillPreview
+                                      ? 'bg-[#EBF2FF]/60 outline-1 outline-dashed outline-[#3370FF] -outline-offset-1 z-[14]'
                                       : ''
                                   } ${
                                     isEditing || isActive
@@ -905,6 +1380,16 @@ export function GridView({
                                       onClose={() => setEditingCell(null)}
                                     />
                                   )}
+
+                                  {(showFillHandle || showPopoverFillHandle) && (
+                                    <div
+                                      onMouseDown={(e) =>
+                                        startFillHandleDrag(e, field, currentRowIdx)
+                                      }
+                                      title="向下/向上拖拽自动填充"
+                                      className="absolute bottom-[-4px] right-[-4px] w-[8px] h-[8px] bg-[#3370FF] border border-white rounded-[1px] cursor-crosshair z-[25] hover:scale-125 transition-transform"
+                                    />
+                                  )}
                                 </div>
                               );
                             })}
@@ -913,6 +1398,11 @@ export function GridView({
                           </div>
                         );
                       })}
+                        {isVirtualized && virtualEnd < flatRows.length && (
+                          <div style={{ height: (flatRows.length - virtualEnd) * rowHeightPx }} />
+                        )}
+                      </>
+                    )}
                   </div>
                 );
               })
@@ -1019,6 +1509,13 @@ export function GridView({
         </div>
       </div>
 
+      {/* Transient Autofill / Clipboard Hint */}
+      {copyToast && (
+        <div className="absolute top-12 right-4 z-50 px-3 py-1.5 rounded-md bg-[#1F2329] text-white text-[12px] shadow-md animate-fade-in-scale pointer-events-none">
+          {copyToast}
+        </div>
+      )}
+
       {/* Floating Batch Selection Action Bar */}
       {selectedRecordIds.size > 0 && (
         <div className="absolute bottom-11 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#1F2329] text-white shadow-[0_8px_24px_rgba(31,35,41,0.28)] animate-fade-in-scale">
@@ -1027,37 +1524,166 @@ export function GridView({
           </span>
           <span className="w-px h-4 bg-white/20 mx-1" />
 
-          {firstSelectField && onBatchUpdateStatus && (
+          {activeBatchField && onBatchUpdateStatus && (
             <div className="relative">
               <button
                 type="button"
-                onClick={() => setBatchStatusOpen((v) => !v)}
+                onClick={() => {
+                  setBatchFieldId(activeBatchField.id);
+                  setBatchInputValue('');
+                  setBatchEditOpen((v) => !v);
+                }}
                 className="px-2.5 py-1 rounded text-[12px] hover:bg-white/15 transition-colors whitespace-nowrap"
               >
-                修改{firstSelectField.name}
+                批量修改字段
               </button>
-              {batchStatusOpen && (
-                <div className="absolute bottom-[calc(100%+8px)] left-0 w-40 bg-white text-[#1F2329] border border-[#DEE0E3] rounded-lg shadow-lg py-1">
-                  {firstSelectField.options?.map((opt) => (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => {
-                        onBatchUpdateStatus(
-                          Array.from(selectedRecordIds),
-                          firstSelectField.id,
-                          opt.id
-                        );
-                        setBatchStatusOpen(false);
+              {batchEditOpen && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="absolute bottom-[calc(100%+8px)] left-0 w-64 bg-white text-[#1F2329] border border-[#DEE0E3] rounded-lg shadow-[0_10px_28px_rgba(31,35,41,0.18)] p-3 space-y-2.5"
+                >
+                  <div>
+                    <label className="block text-[11px] font-medium text-[#646A73] mb-1">
+                      选择要修改的字段
+                    </label>
+                    <select
+                      value={activeBatchField.id}
+                      onChange={(e) => {
+                        setBatchFieldId(e.target.value);
+                        setBatchInputValue('');
                       }}
-                      className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[#F5F6F7] flex items-center gap-2"
+                      className="w-full px-2 py-1.5 text-[12.5px] rounded border border-[#DEE0E3] bg-white outline-none focus:border-[#3370FF]"
                     >
-                      <span
-                        className={`w-2 h-2 rounded-full ${OPTION_COLOR_MAP[opt.color].dot}`}
+                      {editableBatchFields.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {activeBatchField.type === 'select' ? (
+                    <div className="max-h-40 overflow-y-auto space-y-0.5">
+                      {activeBatchField.options?.map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => {
+                            onBatchUpdateStatus(
+                              Array.from(selectedRecordIds),
+                              activeBatchField.id,
+                              opt.id
+                            );
+                            setBatchEditOpen(false);
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded text-left text-[12.5px] hover:bg-[#F5F6F7] flex items-center gap-2"
+                        >
+                          <span
+                            className={`w-2 h-2 rounded-full ${OPTION_COLOR_MAP[opt.color].dot}`}
+                          />
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  ) : activeBatchField.type === 'checkbox' ? (
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onBatchUpdateStatus(
+                            Array.from(selectedRecordIds),
+                            activeBatchField.id,
+                            true
+                          );
+                          setBatchEditOpen(false);
+                        }}
+                        className="py-1.5 rounded bg-[#EBF2FF] text-[#245BDB] text-[12px] font-medium hover:bg-[#3370FF] hover:text-white transition-colors"
+                      >
+                        全部勾选
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onBatchUpdateStatus(
+                            Array.from(selectedRecordIds),
+                            activeBatchField.id,
+                            false
+                          );
+                          setBatchEditOpen(false);
+                        }}
+                        className="py-1.5 rounded bg-[#F5F6F7] text-[#4E5969] text-[12px] font-medium hover:bg-[#EBEDF0] transition-colors"
+                      >
+                        全部取消
+                      </button>
+                    </div>
+                  ) : activeBatchField.type === 'owner' ? (
+                    <div className="max-h-40 overflow-y-auto space-y-0.5">
+                      {members.map((m) => (
+                        <button
+                          key={m.id}
+                          type="button"
+                          onClick={() => {
+                            onBatchUpdateStatus(
+                              Array.from(selectedRecordIds),
+                              activeBatchField.id,
+                              m.id
+                            );
+                            setBatchEditOpen(false);
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded text-left text-[12.5px] hover:bg-[#F5F6F7] flex items-center gap-2"
+                        >
+                          <span
+                            style={{ backgroundColor: m.color }}
+                            className="w-5 h-5 rounded-full text-[10px] text-white flex items-center justify-center font-medium"
+                          >
+                            {m.initials}
+                          </span>
+                          {m.name}
+                        </button>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      <input
+                        type={
+                          activeBatchField.type === 'date'
+                            ? 'date'
+                            : activeBatchField.type === 'number' ||
+                                activeBatchField.type === 'progress' ||
+                                activeBatchField.type === 'rating'
+                              ? 'number'
+                              : 'text'
+                        }
+                        value={batchInputValue}
+                        onChange={(e) => setBatchInputValue(e.target.value)}
+                        placeholder={`输入新的${activeBatchField.name}`}
+                        className="w-full px-2.5 py-1.5 text-[12.5px] rounded border border-[#DEE0E3] outline-none focus:border-[#3370FF]"
                       />
-                      {opt.label}
-                    </button>
-                  ))}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          let nextVal: CellValue = batchInputValue;
+                          if (activeBatchField.type === 'number') {
+                            const n = Number(batchInputValue);
+                            nextVal = Number.isFinite(n) ? n : null;
+                          } else if (activeBatchField.type === 'progress') {
+                            nextVal = Math.max(0, Math.min(100, Math.round(Number(batchInputValue) || 0)));
+                          } else if (activeBatchField.type === 'rating') {
+                            nextVal = Math.max(0, Math.min(5, Math.round(Number(batchInputValue) || 0)));
+                          }
+                          onBatchUpdateStatus(
+                            Array.from(selectedRecordIds),
+                            activeBatchField.id,
+                            nextVal
+                          );
+                          setBatchEditOpen(false);
+                        }}
+                        className="w-full py-1.5 rounded bg-[#3370FF] text-white text-[12px] font-medium hover:bg-[#245BDB] transition-colors"
+                      >
+                        应用到 {selectedRecordIds.size} 条记录
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>

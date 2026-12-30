@@ -1,4 +1,16 @@
-import type { BaseSummary, BitableBase, DataTable, RecordComment, TableRecord, TeamMember } from '../types';
+import type {
+  BackupSummary,
+  BaseSummary,
+  BitableBase,
+  CellValue,
+  DataTable,
+  FieldSchema,
+  FilterRule,
+  RecordComment,
+  SortRule,
+  TableRecord,
+  TeamMember,
+} from '../types';
 
 export type BackendMode = 'goatbase' | 'local';
 
@@ -309,4 +321,115 @@ export async function generateAIFormulaApi(
     throw new Error(data.error || 'AI 生成公式失败');
   }
   return data.formula;
+}
+
+export async function extractRecordWithAIApi(
+  text: string,
+  fields: FieldSchema[]
+): Promise<{ values: Record<string, CellValue> }> {
+  const res = await fetch('/api/ai/extract-record', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text, fields }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    values?: Record<string, CellValue>;
+    error?: string;
+  };
+  if (!res.ok || !data.values) {
+    throw new Error(data.error || 'AI 识别提取失败');
+  }
+  return { values: data.values };
+}
+
+export async function queryTableWithAIApi(params: {
+  question: string;
+  fields: FieldSchema[];
+  sampleRecords: Array<Record<string, unknown>>;
+}): Promise<{ answer: string; filters: FilterRule[]; sorts: SortRule[] }> {
+  const res = await fetch('/api/ai/query', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    answer?: string;
+    filters?: FilterRule[];
+    sorts?: SortRule[];
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || 'AI 查询失败');
+  }
+  return {
+    answer: data.answer || '',
+    filters: Array.isArray(data.filters) ? data.filters : [],
+    sorts: Array.isArray(data.sorts) ? data.sorts : [],
+  };
+}
+
+export async function rotateInboundTokenApi(baseId: string): Promise<string> {
+  const res = await fetch(`/api/bases/${encodeURIComponent(baseId)}/inbound-token/rotate`, {
+    method: 'POST',
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    inboundToken?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.inboundToken) {
+    throw new Error(data.error || '重置令牌失败');
+  }
+  return data.inboundToken;
+}
+
+export async function listBackupsApi(): Promise<BackupSummary[]> {
+  const res = await fetch('/api/backups');
+  const data = (await res.json().catch(() => ({}))) as {
+    backups?: BackupSummary[];
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || '加载快照列表失败');
+  }
+  return Array.isArray(data.backups) ? data.backups : [];
+}
+
+export async function createBackupApi(baseId?: string, reason = 'manual'): Promise<BackupSummary> {
+  const res = await fetch('/api/backups', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ baseId, reason }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    backup?: BackupSummary;
+    error?: string;
+  };
+  if (!res.ok || !data.backup) {
+    throw new Error(data.error || '创建快照失败');
+  }
+  return data.backup;
+}
+
+export async function restoreBackupApi(filename: string): Promise<BitableBase> {
+  const res = await fetch(`/api/backups/${encodeURIComponent(filename)}/restore`, {
+    method: 'POST',
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    base?: BitableBase;
+    error?: string;
+  };
+  if (!res.ok || !data.base) {
+    throw new Error(data.error || '恢复快照失败');
+  }
+  return data.base;
+}
+
+export async function deleteBackupApi(filename: string): Promise<void> {
+  const res = await fetch(`/api/backups/${encodeURIComponent(filename)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || '删除快照失败');
+  }
 }

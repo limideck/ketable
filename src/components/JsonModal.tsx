@@ -1,17 +1,21 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
   Copy,
   Download,
   FileSpreadsheet,
+  History,
   Loader2,
+  Plus,
   RotateCcw,
   Server,
+  Trash2,
   Upload,
   Wifi,
   X,
 } from 'lucide-react';
 import type {
+  BackupSummary,
   BitableBase,
   CellValue,
   DataTable,
@@ -21,8 +25,16 @@ import type {
   TableRecord,
 } from '../types';
 import { FIELD_TYPE_META, OPTION_COLOR_KEYS } from '../types';
-import { testAIConnectionApi, type AIStatus, type BackendHealth } from '../services/api';
-import { inferColumnType, parseDelimitedText, tableToCSV, uid } from '../utils/tableEngine';
+import {
+  createBackupApi,
+  deleteBackupApi,
+  listBackupsApi,
+  restoreBackupApi,
+  testAIConnectionApi,
+  type AIStatus,
+  type BackendHealth,
+} from '../services/api';
+import { formatDateTime, inferColumnType, parseDelimitedText, tableToCSV, uid } from '../utils/tableEngine';
 
 interface JsonModalProps {
   base: BitableBase;
@@ -49,7 +61,7 @@ export function JsonModal({
   onResetDemo,
   onClose,
 }: JsonModalProps) {
-  const [tab, setTab] = useState<'export' | 'import' | 'csv' | 'backend'>('export');
+  const [tab, setTab] = useState<'export' | 'import' | 'csv' | 'backups' | 'backend'>('export');
   const [importText, setImportText] = useState('');
   const [csvText, setCsvText] = useState('');
   const [csvDelimiter, setCsvDelimiter] = useState<',' | '\t'>(',');
@@ -60,6 +72,29 @@ export function JsonModal({
   const [confirmReset, setConfirmReset] = useState(false);
   const [aiTesting, setAiTesting] = useState(false);
   const [aiTestMsg, setAiTestMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [backups, setBackups] = useState<BackupSummary[]>([]);
+  const [backupsLoading, setBackupsLoading] = useState(false);
+  const [creatingBackup, setCreatingBackup] = useState(false);
+  const [restoringFile, setRestoringFile] = useState<string | null>(null);
+  const [confirmRestoreFile, setConfirmRestoreFile] = useState<string | null>(null);
+  const [backupMsg, setBackupMsg] = useState<{ ok: boolean; text: string } | null>(null);
+
+  const loadBackups = async () => {
+    setBackupsLoading(true);
+    try {
+      setBackups(await listBackupsApi());
+    } catch (err) {
+      setBackupMsg({ ok: false, text: err instanceof Error ? err.message : '加载快照失败' });
+    } finally {
+      setBackupsLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (tab === 'backups') {
+      void loadBackups();
+    }
+  }, [tab]);
 
   const jsonPreview = JSON.stringify(base, null, 2);
 
@@ -327,6 +362,18 @@ export function JsonModal({
           </button>
           <button
             type="button"
+            onClick={() => setTab('backups')}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-[13px] font-medium border-b-2 whitespace-nowrap transition-colors ${
+              tab === 'backups'
+                ? 'border-[#3370FF] text-[#3370FF]'
+                : 'border-transparent text-[#646A73] hover:text-[#1F2329]'
+            }`}
+          >
+            <History className="w-3.5 h-3.5" />
+            快照备份
+          </button>
+          <button
+            type="button"
             onClick={() => setTab('backend')}
             className={`inline-flex items-center gap-1.5 px-3 py-2 text-[13px] font-medium border-b-2 whitespace-nowrap transition-colors ${
               tab === 'backend'
@@ -340,7 +387,158 @@ export function JsonModal({
         </div>
 
         <div className="p-5 space-y-4 max-h-[65vh] overflow-y-auto">
-          {tab === 'backend' ? (
+          {tab === 'backups' ? (
+            <div className="space-y-3 text-[13px]">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[12.5px] text-[#646A73]">
+                  系统每天首次保存时自动生成一份快照，最多保留最近 16 份历史版本。
+                </p>
+                <button
+                  type="button"
+                  disabled={creatingBackup}
+                  onClick={async () => {
+                    setCreatingBackup(true);
+                    setBackupMsg(null);
+                    try {
+                      await createBackupApi(base.id, 'manual');
+                      await loadBackups();
+                      setBackupMsg({ ok: true, text: '已创建最新手动快照' });
+                    } catch (err) {
+                      setBackupMsg({
+                        ok: false,
+                        text: err instanceof Error ? err.message : '创建快照失败',
+                      });
+                    } finally {
+                      setCreatingBackup(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#3370FF] text-white text-[12.5px] font-medium hover:bg-[#245BDB] disabled:opacity-50"
+                >
+                  {creatingBackup ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Plus className="w-3.5 h-3.5" />
+                  )}
+                  立即创建快照
+                </button>
+              </div>
+
+              {backupMsg && (
+                <div
+                  className={`px-3 py-2 rounded-md text-[12px] ${
+                    backupMsg.ok
+                      ? 'bg-[#E8F8F0] text-[#157B48]'
+                      : 'bg-[#FEECEC] text-[#C02E2E]'
+                  }`}
+                >
+                  {backupMsg.text}
+                </div>
+              )}
+
+              {backupsLoading ? (
+                <div className="py-10 flex items-center justify-center text-[#8F959E] gap-2">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  正在加载快照列表...
+                </div>
+              ) : backups.length === 0 ? (
+                <div className="py-10 text-center text-[#8F959E] border border-dashed border-[#DEE0E3] rounded-lg">
+                  暂无快照记录，可点击上方按钮立即创建。
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {backups.map((b) => (
+                    <div
+                      key={b.filename}
+                      className="p-3 rounded-lg border border-[#EBEDF0] bg-[#FAFBFD] flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-[#1F2329] truncate">
+                            {b.baseTitle}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[11px] font-medium ${
+                              b.reason === 'daily-auto'
+                                ? 'bg-[#EBF2FF] text-[#245BDB]'
+                                : 'bg-[#EFF0F1] text-[#4E5969]'
+                            }`}
+                          >
+                            {b.reason === 'daily-auto' ? '每日自动' : '手动快照'}
+                          </span>
+                        </div>
+                        <div className="text-[11.5px] font-mono text-[#8F959E] mt-0.5">
+                          {formatDateTime(b.createdAt)} · {(b.size / 1024).toFixed(1)} KB
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {confirmRestoreFile === b.filename ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={restoringFile === b.filename}
+                              onClick={async () => {
+                                setRestoringFile(b.filename);
+                                setBackupMsg(null);
+                                try {
+                                  const restored = await restoreBackupApi(b.filename);
+                                  onImportBase(restored);
+                                  setConfirmRestoreFile(null);
+                                  onClose();
+                                } catch (err) {
+                                  setBackupMsg({
+                                    ok: false,
+                                    text: err instanceof Error ? err.message : '恢复失败',
+                                  });
+                                } finally {
+                                  setRestoringFile(null);
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded bg-[#E5484D] text-white text-[12px] font-medium hover:bg-[#C02E2E]"
+                            >
+                              确认覆盖恢复
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRestoreFile(null)}
+                              className="px-2 py-1 rounded text-[12px] text-[#646A73] hover:bg-[#EBEDF0]"
+                            >
+                              取消
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRestoreFile(b.filename)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#DEE0E3] bg-white hover:bg-[#EBF2FF] hover:text-[#245BDB] text-[12px]"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                            恢复
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await deleteBackupApi(b.filename);
+                              await loadBackups();
+                            } catch (err) {
+                              setBackupMsg({
+                                ok: false,
+                                text: err instanceof Error ? err.message : '删除失败',
+                              });
+                            }
+                          }}
+                          className="p-1.5 rounded text-[#8F959E] hover:text-[#C02E2E] hover:bg-[#FEECEC]"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          ) : tab === 'backend' ? (
             <div className="space-y-4 text-[13px] text-[#1F2329]">
               <div className="p-3.5 rounded-lg bg-[#F7F8FA] border border-[#EBEDF0] space-y-1.5">
                 <div className="flex items-center justify-between">

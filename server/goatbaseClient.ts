@@ -1,14 +1,19 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
+  ActivityLogEntry,
+  AIFieldConfig,
+  AutomationRule,
   BitableBase,
   CellValue,
   DataTable,
   FieldSchema,
+  LookupMode,
   RecordComment,
   SelectOption,
   TableRecord,
   TableView,
   TeamMember,
+  TrashItem,
 } from '../src/types';
 import { SEED_BASE } from '../src/data/seedData';
 
@@ -211,6 +216,20 @@ export class GoatBaseAdapter {
             ? (String(f.number_format) as FieldSchema['numberFormat'])
             : undefined,
           description: f.description ? String(f.description) : undefined,
+          relationTableId: f.relation_table_id ? String(f.relation_table_id) : undefined,
+          relationBidirectional: toBool(f.relation_bidirectional) || undefined,
+          reverseFieldId: f.reverse_field_id ? String(f.reverse_field_id) : undefined,
+          lookupRelationFieldId: f.lookup_relation_field_id
+            ? String(f.lookup_relation_field_id)
+            : undefined,
+          lookupTargetFieldId: f.lookup_target_field_id
+            ? String(f.lookup_target_field_id)
+            : undefined,
+          lookupMode: f.lookup_mode ? (String(f.lookup_mode) as LookupMode) : undefined,
+          formula: f.formula ? String(f.formula) : undefined,
+          aiConfig: f.ai_config
+            ? parseJsonValue<AIFieldConfig | undefined>(f.ai_config, undefined)
+            : undefined,
         }));
 
       const views: TableView[] = viewRows
@@ -229,15 +248,21 @@ export class GoatBaseAdapter {
             groupByFieldId: cfg.groupByFieldId ?? null,
             rowHeight: cfg.rowHeight ?? 'medium',
             freezeFirstCol: cfg.freezeFirstCol ?? true,
+            conditionalFormats: cfg.conditionalFormats,
             kanbanGroupByFieldId: cfg.kanbanGroupByFieldId ?? null,
             kanbanVisibleFieldIds: cfg.kanbanVisibleFieldIds,
             galleryCoverFieldId: cfg.galleryCoverFieldId ?? null,
             galleryVisibleFieldIds: cfg.galleryVisibleFieldIds,
             ganttDateFieldId: cfg.ganttDateFieldId ?? null,
             ganttColorFieldId: cfg.ganttColorFieldId ?? null,
+            calendarDateFieldId: cfg.calendarDateFieldId ?? null,
+            calendarMode: cfg.calendarMode,
+            dashboardWidgets: cfg.dashboardWidgets,
             formTitle: cfg.formTitle,
             formDescription: cfg.formDescription,
             formHiddenFieldIds: cfg.formHiddenFieldIds,
+            formRequiredFieldIds: cfg.formRequiredFieldIds,
+            formConditions: cfg.formConditions,
             aggregations: cfg.aggregations ?? {},
           };
         });
@@ -248,6 +273,7 @@ export class GoatBaseAdapter {
           id: String(r.id),
           values: parseJsonValue<Record<string, CellValue>>(r.values, {}),
           comments: commentsByRec.get(String(r.id)) ?? [],
+          parentId: r.parent_id ? String(r.parent_id) : null,
           createdAt: String(r.created_at),
           updatedAt: String(r.updated_at),
         }));
@@ -271,6 +297,10 @@ export class GoatBaseAdapter {
       activeTableId: String(baseRow.active_table_id || tables[0]?.id || ''),
       members,
       tables,
+      trash: parseJsonValue<TrashItem[]>(baseRow.trash_json, []),
+      activityLogs: parseJsonValue<ActivityLogEntry[]>(baseRow.activity_logs_json, []),
+      automations: parseJsonValue<AutomationRule[]>(baseRow.automations_json, []),
+      inboundToken: baseRow.inbound_token ? String(baseRow.inbound_token) : undefined,
       updatedAt: String(baseRow.updated_at),
     };
   }
@@ -291,6 +321,10 @@ export class GoatBaseAdapter {
       title: base.title,
       is_starred: this.encodeBool(base.isStarred),
       active_table_id: base.activeTableId,
+      trash_json: this.encodeJson(base.trash ?? []),
+      activity_logs_json: this.encodeJson(base.activityLogs ?? []),
+      automations_json: this.encodeJson(base.automations ?? []),
+      inbound_token: base.inboundToken ?? null,
       updated_at: base.updatedAt || now,
     });
     if (baseErr) throw new Error(baseErr.message);
@@ -325,6 +359,14 @@ export class GoatBaseAdapter {
             options: f.options ? this.encodeJson(f.options) : null,
             number_format: f.numberFormat ?? null,
             description: f.description ?? null,
+            relation_table_id: f.relationTableId ?? null,
+            relation_bidirectional: this.encodeBool(Boolean(f.relationBidirectional)),
+            reverse_field_id: f.reverseFieldId ?? null,
+            lookup_relation_field_id: f.lookupRelationFieldId ?? null,
+            lookup_target_field_id: f.lookupTargetFieldId ?? null,
+            lookup_mode: f.lookupMode ?? null,
+            formula: f.formula ?? null,
+            ai_config: f.aiConfig ? this.encodeJson(f.aiConfig) : null,
             sort_order: idx,
           }))
         );
@@ -351,6 +393,7 @@ export class GoatBaseAdapter {
             id: r.id,
             table_id: tbl.id,
             values: this.encodeJson(r.values),
+            parent_id: r.parentId ?? null,
             created_at: r.createdAt || now,
             updated_at: r.updatedAt || now,
           }))
@@ -431,6 +474,14 @@ export class GoatBaseAdapter {
       options: field.options ? this.encodeJson(field.options) : null,
       number_format: field.numberFormat ?? null,
       description: field.description ?? null,
+      relation_table_id: field.relationTableId ?? null,
+      relation_bidirectional: this.encodeBool(Boolean(field.relationBidirectional)),
+      reverse_field_id: field.reverseFieldId ?? null,
+      lookup_relation_field_id: field.lookupRelationFieldId ?? null,
+      lookup_target_field_id: field.lookupTargetFieldId ?? null,
+      lookup_mode: field.lookupMode ?? null,
+      formula: field.formula ?? null,
+      ai_config: field.aiConfig ? this.encodeJson(field.aiConfig) : null,
       sort_order: sortOrder,
     });
     if (error) throw new Error(error.message);
@@ -469,6 +520,7 @@ export class GoatBaseAdapter {
       id: record.id,
       table_id: tableId,
       values: this.encodeJson(record.values),
+      parent_id: record.parentId ?? null,
       created_at: record.createdAt || new Date().toISOString(),
       updated_at: new Date().toISOString(),
     });

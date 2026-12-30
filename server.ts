@@ -1,8 +1,9 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
-import type { BitableBase } from './src/types';
+import type { BitableBase, CellValue, FieldSchema } from './src/types';
 import { SEED_BASE } from './src/data/seedData';
 import {
   GoatBaseAdapter,
@@ -16,18 +17,37 @@ import {
   readLocalBaseById,
   resetLocalBase,
   resolveUploadedFile,
+  rotateLocalBaseInboundToken,
   saveUploadedFile,
   writeLocalBase,
 } from './server/localStore';
 import {
   AIConfigError,
+  extractRecordFromText,
   generateCellText,
   generateFormulaFromPrompt,
   generateTableFromPrompt,
   getAIStatus,
+  queryTableWithNaturalLanguage,
   testAIConnection,
 } from './server/aiClient';
 import { dispatchWebhook } from './server/automationEngine';
+import {
+  createBackupSnapshot,
+  deleteBackupSnapshot,
+  ensureDailyBackup,
+  listBackups,
+  readBackupSnapshot,
+} from './server/backupStore';
+import { startAutomationScheduler } from './server/scheduler';
+
+function safeTokenEqual(provided: string, expected: string): boolean {
+  if (!provided || !expected) return false;
+  const a = Buffer.from(provided, 'utf-8');
+  const b = Buffer.from(expected, 'utf-8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
 
 const PORT = Number(process.env.PORT ?? 3000);
 const isProd = process.env.NODE_ENV === 'production';
@@ -153,10 +173,12 @@ async function bootstrap() {
       const gb = getActiveBackend();
       if (gb) {
         await gb.replaceEntireBase(normalized);
+        ensureDailyBackup(normalized);
         res.json({ ok: true, mode: 'goatbase', updatedAt: normalized.updatedAt });
         return;
       }
       writeLocalBase(normalized);
+      ensureDailyBackup(normalized);
       res.json({ ok: true, mode: 'local', updatedAt: normalized.updatedAt });
     } catch (err) {
       res.status(502).json({
@@ -216,11 +238,13 @@ async function bootstrap() {
       const gb = getActiveBackend();
       if (gb) {
         await gb.replaceEntireBase(normalized);
+        ensureDailyBackup(normalized);
         res.json({ ok: true, mode: 'goatbase', updatedAt: normalized.updatedAt });
         return;
       }
 
       writeLocalBase(normalized);
+      ensureDailyBackup(normalized);
       res.json({ ok: true, mode: 'local', updatedAt: normalized.updatedAt });
     } catch (err) {
       console.error('[PUT /api/base]', err);
@@ -571,6 +595,236 @@ async function bootstrap() {
     }
   });
 
+  // AI text-to-record extraction
+  app.post('/api/ai/extract-record', async (req, res) => {
+    try {
+      const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      const fields = Array.isArray(req.body?.fields) ? (req.body.fields as FieldSchema[]) : [];
+      if (!text || text.length < 2) {
+        res.status(400).json({ error: '请粘贴需要识别提取的文本内容' });
+        return;
+      }
+      if (fields.length === 0) {
+        res.status(400).json({ error: '缺少目标数据表字段定义' });
+        return;
+      }
+      const result = await extractRecordFromText({ text, fields });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof AIConfigError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'AI 提取记录失败',
+      });
+    }
+  });
+
+  // AI natural language query & filter builder
+  app.post('/api/ai/query', async (req, res) => {
+    try {
+      const question = typeof req.body?.question === 'string' ? req.body.question.trim() : '';
+      const fields = Array.isArray(req.body?.fields) ? (req.body.fields as FieldSchema[]) : [];
+      const sampleRecords = Array.isArray(req.body?.sampleRecords)
+        ? (req.body.sampleRecords as Array<Record<string, unknown>>)
+        : [];
+      if (!question) {
+        res.status(400).json({ error: '请输入你想查询的问题或筛选条件' });
+        return;
+      }
+      const result = await queryTableWithNaturalLanguage({
+        question,
+        fields,
+        sampleRecords,
+      });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof AIConfigError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'AI 查询失败',
+      });
+    }
+  });
+
+  // Rotate inbound webhook token for a base
+  app.post('/api/bases/:baseId/inbound-token/rotate', (req, res) => {
+    try {
+      const nextToken = rotateLocalBaseInboundToken(req.params.baseId);
+      if (!nextToken) {
+        res.status(404).json({ error: '未找到目标多维表格' });
+        return;
+      }
+      res.json({ ok: true, inboundToken: nextToken });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : '重置令牌失败',
+      });
+    }
+  });
+
+  // Inbound webhook to append a record into a table (token-authenticated via timingSafeEqual)
+  app.post('/api/inbound/:baseId/:tableId', async (req, res) => {
+    try {
+      const { baseId, tableId } = req.params;
+      const base = readLocalBaseById(baseId);
+      if (!base) {
+        res.status(404).json({ error: '目标多维表格不存在' });
+        return;
+      }
+
+      const authHeader = String(req.headers.authorization || '').trim();
+      const bearerToken = authHeader.toLowerCase().startsWith('bearer ')
+        ? authHeader.slice(7).trim()
+        : '';
+      const headerToken = String(req.headers['x-webhook-token'] || '').trim();
+      const providedToken = headerToken || bearerToken;
+
+      if (!base.inboundToken || !safeTokenEqual(providedToken, base.inboundToken)) {
+        res.status(401).json({ error: '入站 Webhook 令牌无效或缺失' });
+        return;
+      }
+
+      const tbl = base.tables.find((t) => t.id === tableId);
+      if (!tbl) {
+        res.status(404).json({ error: '目标数据表不存在' });
+        return;
+      }
+
+      const payload =
+        req.body?.values && typeof req.body.values === 'object'
+          ? (req.body.values as Record<string, unknown>)
+          : req.body && typeof req.body === 'object'
+            ? (req.body as Record<string, unknown>)
+            : {};
+
+      const values: Record<string, CellValue> = {};
+      for (const field of tbl.fields) {
+        const raw = payload[field.id] !== undefined ? payload[field.id] : payload[field.name];
+        if (raw === undefined || raw === null) continue;
+        if (field.type === 'select' && field.options?.length) {
+          const s = String(raw).trim();
+          const m = field.options.find((o) => o.id === s || o.label === s);
+          if (m) values[field.id] = m.id;
+        } else if (field.type === 'multiSelect' && field.options?.length) {
+          const arr = Array.isArray(raw) ? raw : [raw];
+          values[field.id] = arr
+            .map((x) => field.options?.find((o) => o.id === String(x) || o.label === String(x))?.id)
+            .filter((x): x is string => Boolean(x));
+        } else if (field.type === 'number' || field.type === 'rating' || field.type === 'progress') {
+          const n = Number(raw);
+          if (Number.isFinite(n)) values[field.id] = n;
+        } else if (field.type === 'checkbox') {
+          values[field.id] = Boolean(raw);
+        } else {
+          values[field.id] = String(raw);
+        }
+      }
+
+      const now = new Date().toISOString();
+      const newRec = {
+        id: `rec_${crypto.randomBytes(4).toString('hex')}`,
+        values,
+        comments: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      tbl.records.push(newRec);
+
+      base.activityLogs = [
+        {
+          id: `log_${crypto.randomBytes(3).toString('hex')}`,
+          timestamp: now,
+          action: 'inbound_webhook',
+          summary: `通过入站 Webhook 新增 1 条记录至「${tbl.name}」`,
+          tableId: tbl.id,
+        },
+        ...(base.activityLogs ?? []),
+      ].slice(0, 120);
+
+      writeLocalBase(base);
+      const gb = getActiveBackend();
+      if (gb) {
+        await gb.upsertRecord(tbl.id, newRec).catch(() => {});
+      }
+
+      res.json({ ok: true, recordId: newRec.id, tableId: tbl.id });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : '入站 Webhook 处理失败',
+      });
+    }
+  });
+
+  // Snapshot backups (auto daily + manual create/restore/delete)
+  app.get('/api/backups', (_req, res) => {
+    try {
+      res.json({ backups: listBackups() });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : '获取备份列表失败',
+      });
+    }
+  });
+
+  app.post('/api/backups', async (req, res) => {
+    try {
+      const reason = typeof req.body?.reason === 'string' && req.body.reason.trim()
+        ? req.body.reason.trim()
+        : 'manual';
+      const baseId = typeof req.body?.baseId === 'string' ? req.body.baseId.trim() : '';
+      const targetBase = (baseId && readLocalBaseById(baseId)) || readLocalBase();
+      const summary = createBackupSnapshot(targetBase, reason);
+      res.json({ ok: true, backup: summary });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : '创建快照失败',
+      });
+    }
+  });
+
+  app.post('/api/backups/:filename/restore', async (req, res) => {
+    try {
+      const restored = readBackupSnapshot(req.params.filename);
+      if (!restored) {
+        res.status(404).json({ error: '快照不存在或文件名不合法' });
+        return;
+      }
+      const normalized: BitableBase = {
+        ...restored,
+        updatedAt: new Date().toISOString(),
+      };
+      const gb = getActiveBackend();
+      if (gb) {
+        await gb.replaceEntireBase(normalized);
+      }
+      writeLocalBase(normalized);
+      res.json({ ok: true, base: normalized });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : '恢复快照失败',
+      });
+    }
+  });
+
+  app.delete('/api/backups/:filename', (req, res) => {
+    try {
+      const deleted = deleteBackupSnapshot(req.params.filename);
+      if (!deleted) {
+        res.status(404).json({ error: '快照不存在或文件名不合法' });
+        return;
+      }
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : '删除快照失败',
+      });
+    }
+  });
+
   // Mount Vite middleware in dev, or serve static dist in production (with optional APP_BASE_PATH e.g. /bitable)
   const rawBasePath = (process.env.APP_BASE_PATH || '/').trim();
   const basePath = rawBasePath.startsWith('/') ? rawBasePath.replace(/\/+$/, '') || '/' : `/${rawBasePath}`;
@@ -599,6 +853,7 @@ async function bootstrap() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
+    startAutomationScheduler();
     console.log(`[server] 服务已启动: http://localhost:${PORT}`);
   });
 }

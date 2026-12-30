@@ -1,8 +1,12 @@
 import React, { useState } from 'react';
 import {
+  Check,
+  Clock,
+  Copy,
   Loader2,
   Play,
   Plus,
+  RefreshCw,
   Trash2,
   Webhook,
   X,
@@ -15,20 +19,26 @@ import type {
   DataTable,
 } from '../types';
 import { formatDateTime, uid } from '../utils/tableEngine';
-import { triggerWebhookApi } from '../services/api';
+import { rotateInboundTokenApi, triggerWebhookApi } from '../services/api';
 
 interface AutomationsModalProps {
+  baseId: string;
+  inboundToken?: string;
   tables: DataTable[];
   activeTableId: string;
   automations: AutomationRule[];
   onChangeAutomations: (next: AutomationRule[]) => void;
+  onInboundTokenRotated?: (token: string) => void;
   onClose: () => void;
 }
 
 const TRIGGER_LABELS: Record<AutomationTriggerType, string> = {
   recordCreated: '当新增记录时',
   fieldChanged: '当指定字段变更时',
+  schedule: '按定时周期执行',
 };
+
+const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
 const ACTION_LABELS: Record<AutomationActionType, string> = {
   updateField: '自动修改字段值',
@@ -37,10 +47,13 @@ const ACTION_LABELS: Record<AutomationActionType, string> = {
 };
 
 export function AutomationsModal({
+  baseId,
+  inboundToken,
   tables,
   activeTableId,
   automations,
   onChangeAutomations,
+  onInboundTokenRotated,
   onClose,
 }: AutomationsModalProps) {
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -49,11 +62,17 @@ export function AutomationsModal({
   const [draftTrigger, setDraftTrigger] = useState<AutomationTriggerType>('recordCreated');
   const [draftTriggerFieldId, setDraftTriggerFieldId] = useState('');
   const [draftTriggerValue, setDraftTriggerValue] = useState('');
+  const [draftScheduleFreq, setDraftScheduleFreq] = useState<'daily' | 'weekly'>('daily');
+  const [draftScheduleTime, setDraftScheduleTime] = useState('09:00');
+  const [draftScheduleDay, setDraftScheduleDay] = useState(1);
   const [draftAction, setDraftAction] = useState<AutomationActionType>('updateField');
   const [draftActionFieldId, setDraftActionFieldId] = useState('');
   const [draftActionValue, setDraftActionValue] = useState('');
   const [draftWebhookUrl, setDraftWebhookUrl] = useState('');
   const [formError, setFormError] = useState('');
+  const [rotatingToken, setRotatingToken] = useState(false);
+  const [copiedCurl, setCopiedCurl] = useState(false);
+  const [tokenHint, setTokenHint] = useState('');
 
   const selectedTable = tables.find((t) => t.id === draftTableId) ?? tables[0];
   const tableFields = selectedTable?.fields ?? [];
@@ -88,6 +107,9 @@ export function AutomationsModal({
       trigger: draftTrigger,
       triggerFieldId: draftTrigger === 'fieldChanged' ? draftTriggerFieldId || tableFields[0]?.id : undefined,
       triggerValue: draftTrigger === 'fieldChanged' ? draftTriggerValue.trim() || undefined : undefined,
+      scheduleFreq: draftTrigger === 'schedule' ? draftScheduleFreq : undefined,
+      scheduleTime: draftTrigger === 'schedule' ? draftScheduleTime : undefined,
+      scheduleDay: draftTrigger === 'schedule' && draftScheduleFreq === 'weekly' ? draftScheduleDay : undefined,
       action: draftAction,
       actionFieldId: draftAction !== 'webhook' ? draftActionFieldId : undefined,
       actionValue: draftAction === 'updateField' ? draftActionValue : undefined,
@@ -191,11 +213,16 @@ export function AutomationsModal({
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
               <select
                 value={draftTrigger}
-                onChange={(e) => setDraftTrigger(e.target.value as AutomationTriggerType)}
+                onChange={(e) => {
+                  const next = e.target.value as AutomationTriggerType;
+                  setDraftTrigger(next);
+                  if (next === 'schedule') setDraftAction('webhook');
+                }}
                 className="px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] outline-none focus:border-[#3370FF]"
               >
                 <option value="recordCreated">当新增记录时</option>
                 <option value="fieldChanged">当指定字段变更时</option>
+                <option value="schedule">按定时周期（推送摘要）</option>
               </select>
 
               {draftTrigger === 'fieldChanged' && (
@@ -216,6 +243,42 @@ export function AutomationsModal({
                     value={draftTriggerValue}
                     onChange={(e) => setDraftTriggerValue(e.target.value)}
                     placeholder="仅匹配该值（留空=任意）"
+                    className="px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] outline-none focus:border-[#3370FF]"
+                  />
+                </>
+              )}
+
+              {draftTrigger === 'schedule' && (
+                <>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={draftScheduleFreq}
+                      onChange={(e) =>
+                        setDraftScheduleFreq(e.target.value as 'daily' | 'weekly')
+                      }
+                      className="flex-1 px-2 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] outline-none focus:border-[#3370FF]"
+                    >
+                      <option value="daily">每天</option>
+                      <option value="weekly">每周</option>
+                    </select>
+                    {draftScheduleFreq === 'weekly' && (
+                      <select
+                        value={draftScheduleDay}
+                        onChange={(e) => setDraftScheduleDay(Number(e.target.value))}
+                        className="px-2 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] outline-none focus:border-[#3370FF]"
+                      >
+                        {WEEKDAYS.map((w, idx) => (
+                          <option key={w} value={idx}>
+                            {w}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+                  <input
+                    type="time"
+                    value={draftScheduleTime}
+                    onChange={(e) => setDraftScheduleTime(e.target.value)}
                     className="px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] outline-none focus:border-[#3370FF]"
                   />
                 </>
@@ -373,8 +436,12 @@ export function AutomationsModal({
 
                     <div className="text-[12px] text-[#646A73] flex flex-wrap items-center gap-x-3 gap-y-1">
                       <span>表：{tbl?.name ?? rule.tableId}</span>
-                      <span>
+                      <span className="inline-flex items-center gap-1">
+                        {rule.trigger === 'schedule' && <Clock className="w-3 h-3" />}
                         触发：{TRIGGER_LABELS[rule.trigger]}
+                        {rule.trigger === 'schedule'
+                          ? `（${rule.scheduleFreq === 'weekly' ? `每${WEEKDAYS[rule.scheduleDay ?? 1]}` : '每天'} ${rule.scheduleTime ?? '09:00'}）`
+                          : ''}
                         {triggerField ? `（${triggerField.name}` : ''}
                         {triggerField && rule.triggerValue ? `=${rule.triggerValue}）` : triggerField ? '）' : ''}
                       </span>
@@ -396,6 +463,70 @@ export function AutomationsModal({
                 );
               })
             )}
+          </div>
+
+          {/* Inbound Webhook Card */}
+          <div className="p-4 rounded-lg bg-[#F7F8FA] border border-[#EBEDF0] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[#1F2329]">
+                <Webhook className="w-4 h-4 text-[#3370FF]" />
+                入站 Webhook 自动录表
+              </div>
+              <button
+                type="button"
+                disabled={rotatingToken}
+                onClick={async () => {
+                  setRotatingToken(true);
+                  setTokenHint('');
+                  try {
+                    const nextToken = await rotateInboundTokenApi(baseId);
+                    onInboundTokenRotated?.(nextToken);
+                    setTokenHint('已生成新令牌，旧令牌立即失效');
+                  } catch (err) {
+                    setTokenHint(err instanceof Error ? err.message : '重置失败');
+                  } finally {
+                    setRotatingToken(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#DEE0E3] bg-white hover:bg-[#F5F6F7] text-[11.5px] text-[#1F2329] disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3 h-3 ${rotatingToken ? 'animate-spin' : ''}`} />
+                重置令牌
+              </button>
+            </div>
+            <p className="text-[12px] text-[#646A73] leading-relaxed">
+              外部系统（表单工具、脚本、快捷指令）可通过 POST 请求向当前数据表「{selectedTable?.name}」自动写入记录。
+            </p>
+            {(() => {
+              const origin =
+                typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+              const endpoint = `${origin}/api/inbound/${baseId}/${selectedTable?.id ?? activeTableId}`;
+              const primaryName = selectedTable?.fields[0]?.name ?? '标题';
+              const tokenStr = inboundToken || '<未生成>';
+              const curlSnippet = `curl -X POST "${endpoint}" \\\n  -H "Content-Type: application/json" \\\n  -H "x-webhook-token: ${tokenStr}" \\\n  -d '{"${primaryName}": "来自外部 Webhook 的新记录"}'`;
+              return (
+                <div className="space-y-2">
+                  <div className="relative">
+                    <pre className="p-2.5 pr-16 rounded-md bg-white border border-[#DEE0E3] text-[11px] font-mono text-[#1F2329] overflow-x-auto leading-relaxed">
+                      {curlSnippet}
+                    </pre>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard?.writeText(curlSnippet).catch(() => {});
+                        setCopiedCurl(true);
+                        setTimeout(() => setCopiedCurl(false), 1600);
+                      }}
+                      className="absolute top-2 right-2 inline-flex items-center gap-1 px-2 py-1 rounded bg-[#F5F6F7] hover:bg-[#EBF2FF] hover:text-[#245BDB] text-[11px] text-[#4E5969]"
+                    >
+                      {copiedCurl ? <Check className="w-3 h-3 text-[#1FA862]" /> : <Copy className="w-3 h-3" />}
+                      {copiedCurl ? '已复制' : '复制'}
+                    </button>
+                  </div>
+                  {tokenHint && <p className="text-[11.5px] text-[#157B48]">{tokenHint}</p>}
+                </div>
+              );
+            })()}
           </div>
         </div>
       </div>
