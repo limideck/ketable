@@ -1,10 +1,11 @@
 import React, { useMemo, useState } from 'react';
-import { Loader2, Plus, Sparkles, Trash2, X } from 'lucide-react';
+import { GripVertical, Loader2, Plus, Sparkles, Trash2, X } from 'lucide-react';
 import type {
   AITaskMode,
   DataTable,
   FieldSchema,
   FieldType,
+  FieldValidation,
   LookupMode,
   NumberFormat,
   OptionColorKey,
@@ -125,6 +126,23 @@ export function FieldEditorModal({
     initialField?.aiConfig?.prompt ?? AI_MODE_LABELS.summary.defaultPrompt
   );
 
+  const [autoNumberPrefix, setAutoNumberPrefix] = useState(
+    initialField?.autoNumberPrefix ?? ''
+  );
+  const [autoNumberPad, setAutoNumberPad] = useState<string>(
+    initialField?.autoNumberPad ? String(initialField.autoNumberPad) : ''
+  );
+  const [valRequired, setValRequired] = useState(Boolean(initialField?.validation?.required));
+  const [valUnique, setValUnique] = useState(Boolean(initialField?.validation?.unique));
+  const [valMin, setValMin] = useState(
+    initialField?.validation?.min !== undefined ? String(initialField.validation.min) : ''
+  );
+  const [valMax, setValMax] = useState(
+    initialField?.validation?.max !== undefined ? String(initialField.validation.max) : ''
+  );
+  const [dragOptId, setDragOptId] = useState<string | null>(null);
+  const [dragOverOptId, setDragOverOptId] = useState<string | null>(null);
+
   const [error, setError] = useState('');
 
   const needsOptions = type === 'select' || type === 'multiSelect';
@@ -205,6 +223,28 @@ export function FieldEditorModal({
         ? { lookupRelationFieldId, lookupTargetFieldId, lookupMode }
         : {}),
       ...(type === 'formula' ? { formula: formula.trim() } : {}),
+      ...(type === 'autoNumber'
+        ? {
+            autoNumberPrefix: autoNumberPrefix.trim() || undefined,
+            autoNumberPad: autoNumberPad.trim()
+              ? Math.max(0, Math.min(10, Math.round(Number(autoNumberPad) || 0)))
+              : undefined,
+          }
+        : {}),
+      ...(() => {
+        const validation: FieldValidation = {};
+        if (valRequired) validation.required = true;
+        if (valUnique) validation.unique = true;
+        if (type === 'number' || type === 'progress' || type === 'rating') {
+          if (valMin.trim() !== '' && Number.isFinite(Number(valMin))) {
+            validation.min = Number(valMin);
+          }
+          if (valMax.trim() !== '' && Number.isFinite(Number(valMax))) {
+            validation.max = Number(valMax);
+          }
+        }
+        return Object.keys(validation).length > 0 ? { validation } : {};
+      })(),
       ...(type === 'ai'
         ? {
             aiConfig: {
@@ -636,11 +676,49 @@ export function FieldEditorModal({
             </div>
           )}
 
+          {type === 'autoNumber' && (
+            <div className="p-3 rounded-lg bg-[#F7F8FA] border border-[#EBEDF0] space-y-2.5">
+              <div className="text-[12.5px] font-medium text-[#1F2329]">自动编号格式</div>
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11.5px] text-[#646A73] mb-1">前缀（可选）</label>
+                  <input
+                    type="text"
+                    value={autoNumberPrefix}
+                    onChange={(e) => setAutoNumberPrefix(e.target.value)}
+                    placeholder="例如：TASK-2026-"
+                    className="w-full px-2.5 py-1.5 text-[12.5px] rounded-md border border-[#DEE0E3] bg-white focus:border-[#3370FF] outline-none"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11.5px] text-[#646A73] mb-1">补零位数（0–10）</label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={10}
+                    value={autoNumberPad}
+                    onChange={(e) => setAutoNumberPad(e.target.value)}
+                    placeholder="例如：3 -> 001"
+                    className="w-full px-2.5 py-1.5 text-[12.5px] rounded-md border border-[#DEE0E3] bg-white focus:border-[#3370FF] outline-none"
+                  />
+                </div>
+              </div>
+              <div className="text-[11.5px] text-[#646A73]">
+                预览：<span className="font-mono text-[#245BDB] font-medium">
+                  {autoNumberPrefix}
+                  {Number(autoNumberPad) > 0
+                    ? '1'.padStart(Math.min(10, Math.round(Number(autoNumberPad))), '0')
+                    : '1'}
+                </span>
+              </div>
+            </div>
+          )}
+
           {needsOptions && (
             <div>
               <div className="flex items-center justify-between mb-1.5">
                 <label className="text-[12.5px] font-medium text-[#1F2329]">
-                  选项列表
+                  选项列表（可拖拽排序）
                 </label>
                 <button
                   type="button"
@@ -653,7 +731,38 @@ export function FieldEditorModal({
               </div>
               <div className="space-y-1.5 max-h-44 overflow-y-auto pr-0.5">
                 {options.map((opt) => (
-                  <div key={opt.id} className="flex items-center gap-2">
+                  <div
+                    key={opt.id}
+                    draggable
+                    onDragStart={() => setDragOptId(opt.id)}
+                    onDragOver={(e) => {
+                      if (!dragOptId || dragOptId === opt.id) return;
+                      e.preventDefault();
+                      setDragOverOptId(opt.id);
+                    }}
+                    onDrop={() => {
+                      if (dragOptId && dragOptId !== opt.id) {
+                        const from = options.findIndex((o) => o.id === dragOptId);
+                        const to = options.findIndex((o) => o.id === opt.id);
+                        if (from >= 0 && to >= 0) {
+                          const next = [...options];
+                          const [moved] = next.splice(from, 1);
+                          next.splice(to, 0, moved);
+                          setOptions(next);
+                        }
+                      }
+                      setDragOptId(null);
+                      setDragOverOptId(null);
+                    }}
+                    onDragEnd={() => {
+                      setDragOptId(null);
+                      setDragOverOptId(null);
+                    }}
+                    className={`flex items-center gap-2 rounded-md p-0.5 transition-colors ${
+                      dragOverOptId === opt.id ? 'bg-[#EBF2FF] border-t-2 border-[#3370FF]' : ''
+                    }`}
+                  >
+                    <GripVertical className="w-3.5 h-3.5 text-[#B4B9C1] cursor-grab shrink-0" />
                     <button
                       type="button"
                       onClick={() => cycleColor(opt.id)}
@@ -684,6 +793,50 @@ export function FieldEditorModal({
                   </div>
                 ))}
               </div>
+            </div>
+          )}
+
+          {!['formula', 'lookup', 'autoNumber', 'createdAt', 'updatedAt'].includes(type) && (
+            <div className="p-3 rounded-lg bg-[#F7F8FA] border border-[#EBEDF0] space-y-2">
+              <div className="text-[12.5px] font-medium text-[#1F2329]">数据校验规则（可选）</div>
+              <div className="flex flex-wrap items-center gap-4 text-[12.5px] text-[#1F2329]">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={valRequired}
+                    onChange={(e) => setValRequired(e.target.checked)}
+                    className="w-3.5 h-3.5 accent-[#3370FF]"
+                  />
+                  必填
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={valUnique}
+                    onChange={(e) => setValUnique(e.target.checked)}
+                    className="w-3.5 h-3.5 accent-[#3370FF]"
+                  />
+                  不允许重复值
+                </label>
+              </div>
+              {(type === 'number' || type === 'progress' || type === 'rating') && (
+                <div className="grid grid-cols-2 gap-2.5 pt-1">
+                  <input
+                    type="number"
+                    value={valMin}
+                    onChange={(e) => setValMin(e.target.value)}
+                    placeholder="最小值（留空不限）"
+                    className="px-2.5 py-1.5 text-[12px] rounded-md border border-[#DEE0E3] bg-white outline-none focus:border-[#3370FF]"
+                  />
+                  <input
+                    type="number"
+                    value={valMax}
+                    onChange={(e) => setValMax(e.target.value)}
+                    placeholder="最大值（留空不限）"
+                    className="px-2.5 py-1.5 text-[12px] rounded-md border border-[#DEE0E3] bg-white outline-none focus:border-[#3370FF]"
+                  />
+                </div>
+              )}
             </div>
           )}
         </div>

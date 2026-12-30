@@ -433,3 +433,144 @@ export async function deleteBackupApi(filename: string): Promise<void> {
     throw new Error(data.error || '删除快照失败');
   }
 }
+
+export interface WebDavStatus {
+  configured: boolean;
+  targetOrigin: string | null;
+}
+
+export async function fetchWebDavStatusApi(): Promise<WebDavStatus | null> {
+  try {
+    const res = await fetch('/api/backups/webdav-status');
+    if (!res.ok) return null;
+    return (await res.json()) as WebDavStatus;
+  } catch {
+    return null;
+  }
+}
+
+export async function syncWebDavBackupApi(): Promise<{
+  ok: boolean;
+  filename: string;
+  size: number;
+  status: number;
+}> {
+  const res = await fetch('/api/backups/webdav-sync', { method: 'POST' });
+  const data = (await res.json().catch(() => ({}))) as {
+    ok?: boolean;
+    filename?: string;
+    size?: number;
+    status?: number;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || 'WebDAV 同步失败');
+  }
+  return {
+    ok: Boolean(data.ok),
+    filename: data.filename || '',
+    size: data.size || 0,
+    status: data.status || 200,
+  };
+}
+
+export interface OrphanUploadItem {
+  filename: string;
+  size: number;
+  updatedAt: string;
+}
+
+export async function scanOrphanUploadsApi(): Promise<{
+  orphans: OrphanUploadItem[];
+  totalBytes: number;
+}> {
+  const res = await fetch('/api/uploads/orphans');
+  const data = (await res.json().catch(() => ({}))) as {
+    orphans?: OrphanUploadItem[];
+    totalBytes?: number;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || '扫描孤儿附件失败');
+  }
+  return {
+    orphans: Array.isArray(data.orphans) ? data.orphans : [],
+    totalBytes: data.totalBytes ?? 0,
+  };
+}
+
+export async function cleanupOrphanUploadsApi(
+  filenames: string[]
+): Promise<{ deleted: number; freedBytes: number }> {
+  const res = await fetch('/api/uploads/orphans/cleanup', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ filenames }),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    deleted?: number;
+    freedBytes?: number;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || '清理孤儿附件失败');
+  }
+  return {
+    deleted: data.deleted ?? 0,
+    freedBytes: data.freedBytes ?? 0,
+  };
+}
+
+export async function cleanFieldWithAIApi(params: {
+  instruction: string;
+  field: FieldSchema;
+  records: Array<{ id: string; currentValue: string; contextText: string }>;
+}): Promise<{
+  changes: Array<{
+    recordId: string;
+    proposedValue: CellValue;
+    displayValue: string;
+  }>;
+}> {
+  const res = await fetch('/api/ai/clean-field', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    changes?: Array<{
+      recordId: string;
+      proposedValue: CellValue;
+      displayValue: string;
+    }>;
+    error?: string;
+  };
+  if (!res.ok) {
+    throw new Error(data.error || 'AI 批量清洗失败');
+  }
+  return {
+    changes: Array.isArray(data.changes) ? data.changes : [],
+  };
+}
+
+export async function generateAIDigestApi(params: {
+  baseTitle: string;
+  tableName: string;
+  statsText: string;
+  recentRows: string[];
+}): Promise<string> {
+  const res = await fetch('/api/ai/digest', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = (await res.json().catch(() => ({}))) as {
+    digest?: string;
+    error?: string;
+  };
+  if (!res.ok || !data.digest) {
+    throw new Error(data.error || 'AI 生成简报失败');
+  }
+  return data.digest;
+}
+

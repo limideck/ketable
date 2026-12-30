@@ -4,6 +4,7 @@ import {
   ChevronRight,
   Copy,
   CornerDownRight,
+  Download,
   Loader2,
   Plus,
   Send,
@@ -22,6 +23,8 @@ import type {
 import { FieldTypeIcon } from './FieldIcon';
 import { CellDisplay, CellEditor, MemberAvatar } from './CellRenderer';
 import { MarkdownPreview } from './MarkdownPreview';
+import { uploadFileApi } from '../services/api';
+import { getDisplayText } from '../utils/tableEngine';
 
 interface RecordDetailDrawerProps {
   record: TableRecord;
@@ -69,6 +72,42 @@ export function RecordDetailDrawer({
   const [editingFieldId, setEditingFieldId] = useState<string | null>(null);
   const [commentText, setCommentText] = useState('');
   const [subtaskDraft, setSubtaskDraft] = useState('');
+  const [mdEditingFieldId, setMdEditingFieldId] = useState<string | null>(null);
+  const [mdUploading, setMdUploading] = useState(false);
+
+  const exportRecordAsMarkdown = () => {
+    const pField = fields.find((f) => f.isPrimary) ?? fields[0];
+    const docTitle = pField ? String(record.values[pField.id] || '未命名记录') : record.id;
+    const lines: string[] = [`# ${docTitle}`, ''];
+    for (const f of fields) {
+      if (f.id === pField?.id) continue;
+      if (f.type === 'longText') continue;
+      const txt = getDisplayText(record.values[f.id], f, members, allTables);
+      if (!txt) continue;
+      lines.push(`- **${f.name}**：${txt}`);
+    }
+    const longFields = fields.filter((f) => f.type === 'longText' && record.values[f.id]);
+    for (const lf of longFields) {
+      lines.push('', `## ${lf.name}`, '', String(record.values[lf.id]));
+    }
+    const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${docTitle.replace(/[\\/:*?"<>|]/g, '_').slice(0, 50) || 'note'}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const toggleMarkdownCheckbox = (fieldId: string, current: string, lineIdx: number, checked: boolean) => {
+    const arr = current.split('\n');
+    const target = arr[lineIdx];
+    if (target === undefined) return;
+    arr[lineIdx] = target.replace(/^(\s*[-*]\s+)\[([ xX])\]/, `$1[${checked ? 'x' : ' '}]`);
+    onUpdateCell(record.id, fieldId, arr.join('\n'));
+  };
 
   const primaryField = fields.find((f) => f.isPrimary) ?? fields[0];
   const titleVal = primaryField ? String(record.values[primaryField.id] ?? '') : '';
@@ -120,6 +159,14 @@ export function RecordDetailDrawer({
           </div>
 
           <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={exportRecordAsMarkdown}
+              title="导出为 Markdown 笔记 (.md)"
+              className="p-1.5 rounded-md text-[#646A73] hover:bg-[#F5F6F7] hover:text-[#3370FF] transition-colors"
+            >
+              <Download className="w-4 h-4" />
+            </button>
             <button
               type="button"
               onClick={() => onDuplicate(record.id)}
@@ -229,13 +276,81 @@ export function RecordDetailDrawer({
                           />
                         </div>
                       ) : field.type === 'longText' ? (
-                        <div className="w-full px-2.5 py-2 min-h-[48px]">
-                          {val ? (
-                            <MarkdownPreview content={String(val)} />
+                        <div className="w-full px-2.5 py-2 min-h-[48px]" onClick={(e) => e.stopPropagation()}>
+                          {mdEditingFieldId === field.id ? (
+                            <div className="space-y-2">
+                              <div className="flex items-center justify-between text-[11px] text-[#8F959E]">
+                                <span>支持 Markdown 与粘贴截图自动上传{mdUploading ? '（上传中…）' : ''}</span>
+                                <button
+                                  type="button"
+                                  onClick={() => setMdEditingFieldId(null)}
+                                  className="px-2 py-0.5 rounded bg-[#EBF2FF] text-[#245BDB] font-medium"
+                                >
+                                  完成编辑
+                                </button>
+                              </div>
+                              <textarea
+                                autoFocus
+                                rows={5}
+                                value={String(val ?? '')}
+                                onChange={(e) => onUpdateCell(record.id, field.id, e.target.value)}
+                                onPaste={async (e) => {
+                                  const items = Array.from(e.clipboardData?.items ?? []);
+                                  const imgItem = items.find((it) => it.type.startsWith('image/'));
+                                  if (!imgItem) return;
+                                  const file = imgItem.getAsFile();
+                                  if (!file) return;
+                                  e.preventDefault();
+                                  setMdUploading(true);
+                                  try {
+                                    const uploaded = await uploadFileApi(
+                                      new File([file], `paste-${Date.now()}.png`, { type: file.type })
+                                    );
+                                    const prev = String(val ?? '');
+                                    onUpdateCell(
+                                      record.id,
+                                      field.id,
+                                      `${prev}${prev ? '\n' : ''}![${uploaded.name}](${uploaded.url})\n`
+                                    );
+                                  } catch {
+                                    // ignore paste error
+                                  } finally {
+                                    setMdUploading(false);
+                                  }
+                                }}
+                                placeholder="输入内容，支持 # 标题、- [ ] 待办、**加粗** 与直接粘贴截图…"
+                                className="w-full px-2.5 py-2 text-[12.5px] font-mono rounded-md border border-[#3370FF] bg-white outline-none resize-y"
+                              />
+                              {val && (
+                                <div className="p-2.5 rounded-md bg-[#FAFBFD] border border-[#EBEDF0]">
+                                  <MarkdownPreview
+                                    content={String(val)}
+                                    onToggleTask={(lineIdx, checked) =>
+                                      toggleMarkdownCheckbox(field.id, String(val ?? ''), lineIdx, checked)
+                                    }
+                                  />
+                                </div>
+                              )}
+                            </div>
                           ) : (
-                            <span className="text-[12.5px] text-[#8F959E]">
-                              点击填写内容（支持 Markdown 排版）...
-                            </span>
+                            <div
+                              onClick={() => setMdEditingFieldId(field.id)}
+                              className="cursor-pointer min-h-[32px]"
+                              title="点击编辑 Markdown"
+                            >
+                              {val ? (
+                                <MarkdownPreview
+                                  content={String(val)}
+                                  onToggleTask={(lineIdx, checked) =>
+                                    toggleMarkdownCheckbox(field.id, String(val ?? ''), lineIdx, checked)
+                                  }
+                                />
+                              ) : (
+                                <span className="text-[12.5px] text-[#8F959E]">
+                                  点击填写内容（支持 Markdown 待办勾选与粘贴截图）...
+                                </span>
+                              )}
+                            </div>
                           )}
                         </div>
                       ) : field.type === 'ai' ? (
@@ -293,7 +408,7 @@ export function RecordDetailDrawer({
                         </div>
                       )}
 
-                      {isEditing && !isInlineInput && !isReadOnly && (
+                      {isEditing && !isInlineInput && field.type !== 'longText' && !isReadOnly && (
                         <CellEditor
                           field={field}
                           value={val}

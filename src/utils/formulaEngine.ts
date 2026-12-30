@@ -433,7 +433,14 @@ export function deriveTableRecords(
     // Pass 0: system fields
     for (const f of table.fields) {
       if (f.type === 'autoNumber') {
-        computedValues[f.id] = idx + 1;
+        const seq = idx + 1;
+        const prefix = f.autoNumberPrefix ?? '';
+        const pad = Math.max(0, Math.min(10, Math.round(f.autoNumberPad ?? 0)));
+        if (prefix || pad > 0) {
+          computedValues[f.id] = `${prefix}${pad > 0 ? String(seq).padStart(pad, '0') : seq}`;
+        } else {
+          computedValues[f.id] = seq;
+        }
       } else if (f.type === 'createdAt') {
         computedValues[f.id] = rec.createdAt;
       } else if (f.type === 'updatedAt') {
@@ -468,10 +475,14 @@ export function deriveTableRecords(
           if (
             refField.type === 'number' ||
             refField.type === 'progress' ||
-            refField.type === 'rating' ||
-            refField.type === 'autoNumber'
+            refField.type === 'rating'
           ) {
             return Number(raw) || 0;
+          }
+          if (refField.type === 'autoNumber') {
+            if (typeof raw === 'number') return raw;
+            const m = String(raw ?? '').match(/(\d+)$/);
+            return m ? Number(m[1]) : 0;
           }
           if (refField.type === 'dateRange' && isDateRange(raw)) {
             return raw.start || '';

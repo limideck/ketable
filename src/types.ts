@@ -110,8 +110,20 @@ export interface FieldSchema {
   lookupMode?: LookupMode;
   // Formula config
   formula?: string;
+  // Auto-number format config
+  autoNumberPrefix?: string;
+  autoNumberPad?: number;
+  // Validation rules
+  validation?: FieldValidation;
   // AI field config
   aiConfig?: AIFieldConfig;
+}
+
+export interface FieldValidation {
+  required?: boolean;
+  unique?: boolean;
+  min?: number;
+  max?: number;
 }
 
 export interface RecordComment {
@@ -164,16 +176,19 @@ export interface SortRule {
   direction: 'asc' | 'desc';
 }
 
-export type DashboardWidgetType = 'kpi' | 'bar' | 'donut' | 'progress';
+export type DashboardWidgetType = 'kpi' | 'bar' | 'donut' | 'progress' | 'trend';
 
 export type DashboardMetric = 'count' | 'sum' | 'avg' | 'checkedRate';
+
+export type TrendGranularity = 'day' | 'week' | 'month';
 
 export interface DashboardWidget {
   id: string;
   title: string;
   type: DashboardWidgetType;
-  fieldId?: string; // groupBy field for bar/donut, value field for kpi/progress
-  valueFieldId?: string; // optional numeric metric field for bar/donut
+  fieldId?: string; // groupBy field for bar/donut, date field for trend, value field for kpi/progress
+  valueFieldId?: string; // optional numeric metric field for bar/donut/trend
+  trendGranularity?: TrendGranularity;
   metric: DashboardMetric;
   span: 3 | 4 | 6 | 12;
 }
@@ -230,6 +245,7 @@ export interface AutomationRule {
   actionFieldId?: string;
   actionValue?: string;
   webhookUrl?: string;
+  autoDigest?: boolean;
   lastRunAt?: string;
   lastResult?: string;
   runCount?: number;

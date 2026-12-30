@@ -689,3 +689,124 @@ export async function queryTableWithNaturalLanguage(params: {
 
   return { answer, filters, sorts };
 }
+
+export async function cleanFieldValuesWithAI(params: {
+  instruction: string;
+  field: FieldSchema;
+  records: Array<{ id: string; currentValue: string; contextText: string }>;
+}): Promise<{
+  changes: Array<{
+    recordId: string;
+    proposedValue: string | number | boolean | string[] | null;
+    displayValue: string;
+  }>;
+}> {
+  const limited = params.records.slice(0, 60);
+  if (limited.length === 0) return { changes: [] };
+
+  const fieldInfo: Record<string, unknown> = {
+    name: params.field.name,
+    type: params.field.type,
+  };
+  if (params.field.options?.length) {
+    fieldInfo.options = params.field.options.map((o) => o.label);
+  }
+
+  const sys = `你是多维表格数据清洗与批量分类助手。请根据用户指令，对每条记录的目标字段提出清洗后的新值。
+目标字段定义：${JSON.stringify(fieldInfo)}
+必须只输出纯 JSON 对象（不要代码块、不要任何解释），格式严格如下：
+{
+  "items": [
+    { "id": "记录id", "value": "清洗后的值" }
+  ]
+}
+规则：
+1. 若某条记录无需修改或无法判断，请省略该条记录或保持与当前值一致。
+2. select 只能填给定 options 中的某个 label；multiSelect 填 option label 数组。
+3. date 严格使用 YYYY-MM-DD 格式。
+4. number/rating/progress 填数字，checkbox 填布尔值。`;
+
+  const user = [
+    `清洗规则：${params.instruction.slice(0, 500)}`,
+    '',
+    '待处理记录：',
+    JSON.stringify(
+      limited.map((r) => ({
+        id: r.id,
+        current: r.currentValue,
+        context: r.contextText.slice(0, 240),
+      }))
+    ),
+  ].join('\n');
+
+  const raw = await callChatCompletion(sys, user, {
+    temperature: 0.1,
+    maxTokens: 2048,
+  });
+
+  const parsed = extractJsonObject(raw);
+  if (!parsed || !Array.isArray(parsed.items)) {
+    throw new AIConfigError('AI 返回的清洗结果无法解析为有效 JSON，请简化规则或减少记录数后重试。', 502);
+  }
+
+  const validIds = new Set(limited.map((r) => r.id));
+  const currentMap = new Map(limited.map((r) => [r.id, r.currentValue]));
+  const changes: Array<{
+    recordId: string;
+    proposedValue: string | number | boolean | string[] | null;
+    displayValue: string;
+  }> = [];
+
+  for (const item of parsed.items) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const rid = typeof obj.id === 'string' ? obj.id : '';
+    if (!rid || !validIds.has(rid)) continue;
+    const coerced = coerceExtractedValue(params.field, obj.value);
+    if (coerced === null) continue;
+
+    let displayValue = '';
+    if (params.field.type === 'select' && params.field.options?.length) {
+      displayValue =
+        params.field.options.find((o) => o.id === coerced)?.label ?? String(coerced);
+    } else if (params.field.type === 'multiSelect' && Array.isArray(coerced)) {
+      displayValue = coerced
+        .map((id) => params.field.options?.find((o) => o.id === id)?.label ?? id)
+        .join('、');
+    } else if (params.field.type === 'checkbox') {
+      displayValue = coerced ? '是' : '否';
+    } else {
+      displayValue = String(coerced);
+    }
+
+    if (displayValue !== (currentMap.get(rid) ?? '')) {
+      changes.push({ recordId: rid, proposedValue: coerced, displayValue });
+    }
+  }
+
+  return { changes };
+}
+
+export async function generateDigestWithAI(params: {
+  baseTitle: string;
+  tableName: string;
+  statsText: string;
+  recentRows: string[];
+}): Promise<string> {
+  const sys =
+    '你是个人效率助理。请基于多维表格的统计指标和近期记录，输出一份简明清晰的中文工作简报（包含：整体进展、待办/逾期重点、下一步建议），纯文本排版，控制在 250 字以内。';
+  const user = [
+    `多维表格：${params.baseTitle}`,
+    `数据表：${params.tableName}`,
+    `统计概览：${params.statsText}`,
+    '',
+    '记录摘要：',
+    params.recentRows.slice(0, 30).join('\n') || '(暂无记录)',
+  ].join('\n');
+
+  return callChatCompletion(sys, user, {
+    temperature: 0.35,
+    maxTokens: 600,
+  });
+}
+

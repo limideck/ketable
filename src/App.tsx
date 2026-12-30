@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUpDown,
   Columns2,
+  Command,
+  Copy,
   Database,
   Filter,
   FolderKanban,
@@ -10,6 +12,7 @@ import {
   LayoutGrid,
   Loader2,
   MessageSquareText,
+  MoreHorizontal,
   Paintbrush,
   PanelLeftClose,
   PanelLeftOpen,
@@ -21,8 +24,11 @@ import {
   Sparkles,
   Square,
   Star,
+  Target,
   Trash2,
   Undo2,
+  Users,
+  Wand2,
   X,
   Zap,
 } from 'lucide-react';
@@ -87,6 +93,10 @@ import { TemplatesModal } from './components/TemplatesModal';
 import { FindReplaceModal } from './components/FindReplaceModal';
 import { AITextToRecordModal } from './components/AITextToRecordModal';
 import { NLQueryModal } from './components/NLQueryModal';
+import { CommandPaletteModal } from './components/CommandPaletteModal';
+import { TodayFocusModal } from './components/TodayFocusModal';
+import { MembersModal } from './components/MembersModal';
+import { AICleanModal } from './components/AICleanModal';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAControls';
 import {
   ConditionalFormatPopover,
@@ -172,7 +182,9 @@ export default function App() {
     }
   }, []);
 
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 1024 : true
+  );
   const [searchQuery, setSearchQuery] = useState('');
   const [openPopover, setOpenPopover] = useState<OpenPopover>(null);
   const [selectedRecordIds, setSelectedRecordIds] = useState<Set<string>>(new Set());
@@ -189,6 +201,15 @@ export default function App() {
   const [findReplaceOpen, setFindReplaceOpen] = useState(false);
   const [aiRecordOpen, setAiRecordOpen] = useState(false);
   const [nlQueryOpen, setNlQueryOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [todayFocusOpen, setTodayFocusOpen] = useState(false);
+  const [membersOpen, setMembersOpen] = useState(false);
+  const [aiCleanOpen, setAiCleanOpen] = useState(false);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const [editingViewId, setEditingViewId] = useState<string | null>(null);
+  const [viewNameDraft, setViewNameDraft] = useState('');
+  const [dragViewId, setDragViewId] = useState<string | null>(null);
+  const [dragOverViewId, setDragOverViewId] = useState<string | null>(null);
   const addViewBtnRef = useRef<HTMLButtonElement | null>(null);
   const [addViewMenuPos, setAddViewMenuPos] = useState<{ top: number; left: number } | null>(null);
   const [aiLoadingKeys, setAiLoadingKeys] = useState<Set<string>>(new Set());
@@ -370,9 +391,14 @@ export default function App() {
     });
   }, [base, showToast]);
 
-  // Global keyboard shortcuts for undo / redo
+  // Global keyboard shortcuts for undo / redo / find / command palette
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((v) => !v);
+        return;
+      }
       const target = e.target as HTMLElement;
       const isInput =
         target.tagName === 'INPUT' ||
@@ -793,6 +819,63 @@ export default function App() {
     [activeTable.fields, handleAddRecord]
   );
 
+  const handleAppendFilledRecords = useCallback(
+    (rows: Array<Record<string, CellValue>>) => {
+      if (rows.length === 0) return;
+      const now = new Date().toISOString();
+      const newRecords: TableRecord[] = rows.map((vals) => ({
+        id: uid('rec'),
+        values: { ...vals },
+        comments: [],
+        createdAt: now,
+        updatedAt: now,
+      }));
+      commit((prev) => ({
+        ...prev,
+        tables: prev.tables.map((t) =>
+          t.id === prev.activeTableId
+            ? { ...t, records: [...t.records, ...newRecords] }
+            : t
+        ),
+        activityLogs: appendLog(
+          prev,
+          '下拉填充新增',
+          `在「${activeTable.name}」下拉自动新增了 ${newRecords.length} 条记录`,
+          activeTable.id
+        ),
+      }));
+      showToast(`已自动向下新增 ${newRecords.length} 条记录`);
+    },
+    [activeTable.id, activeTable.name, commit, showToast]
+  );
+
+  const handleInsertRecordRelative = useCallback(
+    (anchorRecordId: string, position: 'above' | 'below') => {
+      const now = new Date().toISOString();
+      const primary = activeTable.fields.find((f) => f.isPrimary) ?? activeTable.fields[0];
+      const newRec: TableRecord = {
+        id: uid('rec'),
+        values: primary ? { [primary.id]: '' } : {},
+        comments: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      commit((prev) => ({
+        ...prev,
+        tables: prev.tables.map((t) => {
+          if (t.id !== prev.activeTableId) return t;
+          const idx = t.records.findIndex((r) => r.id === anchorRecordId);
+          const nextRecords = [...t.records];
+          if (idx < 0) nextRecords.push(newRec);
+          else nextRecords.splice(position === 'above' ? idx : idx + 1, 0, newRec);
+          return { ...t, records: nextRecords };
+        }),
+      }));
+      showToast(position === 'above' ? '已在上方插入记录' : '已在下方插入记录');
+    },
+    [activeTable.fields, commit, showToast]
+  );
+
   const handleReorderRecords = useCallback(
     (sourceId: string, targetId: string) => {
       updateActiveTable((t) => {
@@ -1170,11 +1253,28 @@ export default function App() {
           }
         }
 
+        let rewrittenFormulaCount = 0;
+        const renamedOld =
+          existingField && existingField.name !== nextField.name
+            ? existingField.name
+            : null;
         const nextTables = prev.tables.map((t) => {
           if (t.id === activeTbl.id) {
-            const nextFields = exists
+            const rawFields = exists
               ? t.fields.map((f) => (f.id === nextField.id ? nextField : f))
               : [...t.fields, nextField];
+            const nextFields = renamedOld
+              ? rawFields.map((f) => {
+                  if (f.type !== 'formula' || typeof f.formula !== 'string') return f;
+                  const token = `{${renamedOld}}`;
+                  if (!f.formula.includes(token)) return f;
+                  rewrittenFormulaCount += 1;
+                  return {
+                    ...f,
+                    formula: f.formula.split(token).join(`{${nextField.name}}`),
+                  };
+                })
+              : rawFields;
             const nextViews = exists
               ? t.views
               : t.views.map((v) => ({
@@ -1207,7 +1307,9 @@ export default function App() {
           activityLogs: appendLog(
             prev,
             exists ? '编辑字段' : '新增字段',
-            `「${activeTbl.name}」${exists ? '更新' : '创建'}了字段「${nextField.name}」`,
+            `「${activeTbl.name}」${exists ? '更新' : '创建'}了字段「${nextField.name}」${
+              rewrittenFormulaCount > 0 ? `（同步更新 ${rewrittenFormulaCount} 个公式引用）` : ''
+            }`,
             activeTbl.id
           ),
         };
@@ -1216,7 +1318,7 @@ export default function App() {
         createdReverse
           ? `已创建双向关联字段「${field.name}」并同步目标表`
           : fieldModal?.mode === 'edit'
-            ? '字段已更新'
+            ? '字段已更新（公式引用已自动同步）'
             : `已添加字段「${field.name}」`
       );
     },
@@ -1430,6 +1532,45 @@ export default function App() {
     });
   };
 
+  const handleRenameView = (viewId: string, name: string) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    updateActiveTable((t) => ({
+      ...t,
+      views: t.views.map((v) => (v.id === viewId ? { ...v, name: trimmed } : v)),
+    }));
+  };
+
+  const handleDuplicateView = (viewId: string) => {
+    const src = activeTable.views.find((v) => v.id === viewId);
+    if (!src) return;
+    const copy: TableView = {
+      ...structuredClone(src),
+      id: uid('v'),
+      name: `${src.name} (副本)`,
+    };
+    updateActiveTable((t) => {
+      const idx = t.views.findIndex((v) => v.id === viewId);
+      const nextViews = [...t.views];
+      nextViews.splice(idx + 1, 0, copy);
+      return { ...t, views: nextViews, activeViewId: copy.id };
+    });
+    showToast(`已复制视图「${copy.name}」`);
+  };
+
+  const handleReorderViews = (sourceId: string, targetId: string) => {
+    if (sourceId === targetId) return;
+    updateActiveTable((t) => {
+      const list = [...t.views];
+      const fromIdx = list.findIndex((v) => v.id === sourceId);
+      const toIdx = list.findIndex((v) => v.id === targetId);
+      if (fromIdx < 0 || toIdx < 0) return t;
+      const [moved] = list.splice(fromIdx, 1);
+      list.splice(toIdx, 0, moved);
+      return { ...t, views: list };
+    });
+  };
+
   // Multi-base workspace actions
   const handleSelectBase = async (baseId: string) => {
     try {
@@ -1533,7 +1674,10 @@ export default function App() {
   return (
     <div
       className="h-screen w-screen flex flex-col bg-white overflow-hidden"
-      onClick={() => setOpenPopover(null)}
+      onClick={() => {
+        setOpenPopover(null);
+        setMobileMoreOpen(false);
+      }}
     >
       {/* 1. Top Navigation Bar (52px Feishu Native Header) */}
       <header className="h-[52px] shrink-0 px-4 border-b border-[#DEE0E3] bg-white flex items-center justify-between gap-3 z-40">
@@ -1601,6 +1745,39 @@ export default function App() {
           <PWAInstallButton />
           <button
             type="button"
+            onClick={() => {
+              void refreshBaseSummaries();
+              setCommandPaletteOpen(true);
+            }}
+            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-[#F7F8FA] text-[12px] text-[#646A73] hover:bg-[#EBEDF0] hover:text-[#1F2329] transition-colors whitespace-nowrap shrink-0"
+            title="全局命令面板 (Ctrl+K)"
+          >
+            <Command className="w-3.5 h-3.5" />
+            <span>搜索</span>
+            <kbd className="font-mono text-[10px] px-1 rounded bg-white border border-[#DEE0E3]">
+              ⌘K
+            </kbd>
+          </button>
+          <button
+            type="button"
+            onClick={() => setTodayFocusOpen(true)}
+            className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] font-medium text-[#1F2329] hover:bg-[#F5F6F7] transition-colors whitespace-nowrap shrink-0"
+            title="跨表今日焦点"
+          >
+            <Target className="w-3.5 h-3.5 text-[#E5484D]" />
+            今日焦点
+          </button>
+          <button
+            type="button"
+            onClick={() => setMembersOpen(true)}
+            className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] font-medium text-[#1F2329] hover:bg-[#F5F6F7] transition-colors whitespace-nowrap shrink-0"
+            title="成员管理"
+          >
+            <Users className="w-3.5 h-3.5 text-[#646A73]" />
+            成员
+          </button>
+          <button
+            type="button"
             onClick={() => setAutomationsOpen(true)}
             className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] font-medium text-[#1F2329] hover:bg-[#F5F6F7] transition-colors whitespace-nowrap shrink-0"
             title="自动化规则"
@@ -1625,11 +1802,59 @@ export default function App() {
           <button
             type="button"
             onClick={() => setJsonModalOpen(true)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] font-medium text-[#1F2329] hover:bg-[#F5F6F7] transition-colors whitespace-nowrap shrink-0"
+            className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[12.5px] font-medium text-[#1F2329] hover:bg-[#F5F6F7] transition-colors whitespace-nowrap shrink-0"
           >
             <Database className="w-3.5 h-3.5 text-[#646A73]" />
-            数据 / CSV
+            数据 / Excel
           </button>
+
+          {/* Mobile "更多" menu exposing AI & workspace tools */}
+          <div className="relative lg:hidden">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setMobileMoreOpen((v) => !v);
+              }}
+              className="inline-flex items-center justify-center p-1.5 rounded-md border border-[#DEE0E3] bg-white text-[#1F2329] hover:bg-[#F5F6F7]"
+              title="更多功能"
+            >
+              <MoreHorizontal className="w-4 h-4" />
+            </button>
+            {mobileMoreOpen && (
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="fixed right-3 top-[54px] z-[80] w-48 bg-white border border-[#DEE0E3] rounded-lg shadow-[0_10px_28px_rgba(31,35,41,0.18)] py-1 text-[13px]"
+              >
+                {[
+                  { label: '命令搜索 (⌘K)', icon: <Command className="w-3.5 h-3.5" />, run: () => { void refreshBaseSummaries(); setCommandPaletteOpen(true); } },
+                  { label: '今日焦点', icon: <Target className="w-3.5 h-3.5 text-[#E5484D]" />, run: () => setTodayFocusOpen(true) },
+                  { label: '成员管理', icon: <Users className="w-3.5 h-3.5" />, run: () => setMembersOpen(true) },
+                  { label: 'AI 录表', icon: <Sparkles className="w-3.5 h-3.5 text-[#245BDB]" />, run: () => setAiRecordOpen(true) },
+                  { label: 'AI 问答', icon: <MessageSquareText className="w-3.5 h-3.5 text-[#245BDB]" />, run: () => setNlQueryOpen(true) },
+                  { label: 'AI 清洗', icon: <Wand2 className="w-3.5 h-3.5 text-[#245BDB]" />, run: () => setAiCleanOpen(true) },
+                  { label: '查找替换', icon: <Replace className="w-3.5 h-3.5" />, run: () => setFindReplaceOpen(true) },
+                  { label: '自动化', icon: <Zap className="w-3.5 h-3.5 text-[#3370FF]" />, run: () => setAutomationsOpen(true) },
+                  { label: '回收站与日志', icon: <History className="w-3.5 h-3.5" />, run: () => setTrashOpen(true) },
+                  { label: '数据 / Excel', icon: <Database className="w-3.5 h-3.5" />, run: () => setJsonModalOpen(true) },
+                ].map((item) => (
+                  <button
+                    key={item.label}
+                    type="button"
+                    onClick={() => {
+                      setMobileMoreOpen(false);
+                      item.run();
+                    }}
+                    className="w-full flex items-center gap-2 px-3 py-2 text-left text-[#1F2329] hover:bg-[#F5F6F7]"
+                  >
+                    {item.icon}
+                    <span>{item.label}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
           <button
             type="button"
             onClick={() => handleAddRecord()}
@@ -1642,10 +1867,17 @@ export default function App() {
       </header>
 
       {/* 2. Main Body: Left Sidebar + Right Workspace */}
-      <div className="flex-1 flex min-h-0 overflow-hidden">
-        {/* Left Sidebar: Tables Switcher */}
+      <div className="relative flex-1 flex min-h-0 overflow-hidden">
+        {/* Mobile Backdrop */}
         {sidebarOpen && (
-          <aside className="w-[236px] shrink-0 bg-[#F7F8FA] border-r border-[#DEE0E3] flex flex-col select-none">
+          <div
+            onClick={() => setSidebarOpen(false)}
+            className="fixed inset-0 top-[52px] z-30 bg-black/25 lg:hidden"
+          />
+        )}
+        {/* Left Sidebar: Tables Switcher (drawer on < lg) */}
+        {sidebarOpen && (
+          <aside className="fixed lg:static top-[52px] bottom-0 left-0 z-40 w-[236px] shrink-0 bg-[#F7F8FA] border-r border-[#DEE0E3] flex flex-col select-none shadow-lg lg:shadow-none">
             <div className="flex items-center justify-between px-3.5 pt-3.5 pb-2">
               <span className="text-[12px] font-medium text-[#646A73]">
                 数据表（{base.tables.length}）
@@ -1771,6 +2003,23 @@ export default function App() {
                 <LayoutGrid className="w-4 h-4" />
                 <span>模板中心</span>
               </button>
+              <div className="my-1.5 border-t border-[#EBEDF0]" />
+              <button
+                type="button"
+                onClick={() => setTodayFocusOpen(true)}
+                className="w-full flex items-center gap-2 px-2.5 py-2 rounded-md text-[13px] text-[#4E5969] hover:bg-[#ECEEF1] hover:text-[#1F2329] transition-colors"
+              >
+                <Target className="w-4 h-4 text-[#E5484D]" />
+                <span>今日焦点</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setMembersOpen(true)}
+                className="w-full flex items-center gap-2 px-2.5 py-2 rounded-md text-[13px] text-[#4E5969] hover:bg-[#ECEEF1] hover:text-[#1F2329] transition-colors"
+              >
+                <Users className="w-4 h-4" />
+                <span>成员管理</span>
+              </button>
             </div>
 
             <div className="p-3 border-t border-[#EBEDF0] text-[11.5px] text-[#8F959E] space-y-1.5">
@@ -1804,18 +2053,46 @@ export default function App() {
           <div className="h-[40px] shrink-0 px-3 border-b border-[#EBEDF0] flex items-center gap-1 overflow-x-auto bg-white">
             {activeTable.views.map((v) => {
               const active = v.id === activeView.id;
+              const isEditing = editingViewId === v.id;
               return (
                 <div
                   key={v.id}
+                  draggable={!isEditing}
+                  onDragStart={() => setDragViewId(v.id)}
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    if (dragViewId && dragViewId !== v.id) setDragOverViewId(v.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverViewId === v.id) setDragOverViewId(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    if (dragViewId && dragViewId !== v.id) {
+                      handleReorderViews(dragViewId, v.id);
+                    }
+                    setDragViewId(null);
+                    setDragOverViewId(null);
+                  }}
+                  onDragEnd={() => {
+                    setDragViewId(null);
+                    setDragOverViewId(null);
+                  }}
                   onClick={() => {
                     updateActiveTable((t) => ({ ...t, activeViewId: v.id }), false);
                     setOpenPopover(null);
                   }}
+                  onDoubleClick={(e) => {
+                    e.stopPropagation();
+                    setEditingViewId(v.id);
+                    setViewNameDraft(v.name);
+                  }}
+                  title="双击重命名，拖拽调整顺序"
                   className={`group relative h-full inline-flex items-center gap-1.5 px-3 text-[13px] cursor-pointer whitespace-nowrap shrink-0 transition-colors ${
                     active
                       ? 'text-[#3370FF] font-semibold'
                       : 'text-[#646A73] hover:text-[#1F2329] hover:bg-[#F5F6F7]'
-                  }`}
+                  } ${dragOverViewId === v.id ? 'border-l-2 border-[#3370FF]' : ''}`}
                 >
                   <ViewTypeIcon
                     type={v.type}
@@ -1823,7 +2100,41 @@ export default function App() {
                       active ? 'text-[#3370FF]' : 'text-[#8F959E]'
                     }`}
                   />
-                  <span>{v.name}</span>
+                  {isEditing ? (
+                    <input
+                      autoFocus
+                      type="text"
+                      value={viewNameDraft}
+                      onClick={(e) => e.stopPropagation()}
+                      onChange={(e) => setViewNameDraft(e.target.value)}
+                      onBlur={() => {
+                        handleRenameView(v.id, viewNameDraft);
+                        setEditingViewId(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          handleRenameView(v.id, viewNameDraft);
+                          setEditingViewId(null);
+                        } else if (e.key === 'Escape') {
+                          setEditingViewId(null);
+                        }
+                      }}
+                      className="w-24 px-1 py-0.5 text-[12.5px] bg-white border border-[#3370FF] rounded outline-none text-[#1F2329] font-normal"
+                    />
+                  ) : (
+                    <span>{v.name}</span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleDuplicateView(v.id);
+                    }}
+                    className="opacity-0 group-hover:opacity-100 ml-0.5 p-0.5 rounded hover:bg-[#DEE0E3] text-[#8F959E] hover:text-[#1F2329]"
+                    title="复制视图"
+                  >
+                    <Copy className="w-3 h-3" />
+                  </button>
                   {activeTable.views.length > 1 && (
                     <button
                       type="button"
@@ -1831,7 +2142,7 @@ export default function App() {
                         e.stopPropagation();
                         handleDeleteView(v.id);
                       }}
-                      className="opacity-0 group-hover:opacity-100 ml-0.5 p-0.5 rounded hover:bg-[#DEE0E3] text-[#8F959E] hover:text-[#1F2329]"
+                      className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-[#DEE0E3] text-[#8F959E] hover:text-[#1F2329]"
                       title="删除视图"
                     >
                       <X className="w-3 h-3" />
@@ -2180,6 +2491,15 @@ export default function App() {
                   <MessageSquareText className="w-3.5 h-3.5" />
                   AI 问答
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setAiCleanOpen(true)}
+                  title="AI 批量清洗字段内容"
+                  className="hidden xl:inline-flex items-center gap-1 px-2 py-1.5 rounded-md text-[12.5px] text-[#245BDB] hover:bg-[#EBF2FF] whitespace-nowrap transition-colors"
+                >
+                  <Wand2 className="w-3.5 h-3.5" />
+                  AI 清洗
+                </button>
               </div>
 
               {/* Right Controls: Undo / Redo + Live Search */}
@@ -2292,6 +2612,8 @@ export default function App() {
               }
               onAddOption={handleAddOption}
               onBatchUpdateStatus={handleBatchUpdateStatus}
+              onAppendFilledRecords={handleAppendFilledRecords}
+              onInsertRecordRelative={handleInsertRecordRelative}
             />
           )}
 
@@ -2337,6 +2659,9 @@ export default function App() {
 
           {activeView.type === 'calendar' && (
             <CalendarView
+              baseId={base.id}
+              tableId={activeTable.id}
+              inboundToken={base.inboundToken}
               fields={orderedFields}
               records={filteredRecords}
               view={activeView}
@@ -2356,6 +2681,27 @@ export default function App() {
               members={base.members}
               onUpdateWidgets={(widgets) => updateActiveView({ dashboardWidgets: widgets })}
               onOpenDetail={(id) => setDetailRecordId(id)}
+              onJumpToGridFilter={(fieldId, value) => {
+                const gridView = activeTable.views.find((v) => v.type === 'grid');
+                if (gridView) {
+                  updateActiveTable((t) => ({
+                    ...t,
+                    activeViewId: gridView.id,
+                    views: t.views.map((v) =>
+                      v.id === gridView.id
+                        ? {
+                            ...v,
+                            filters: [
+                              ...v.filters,
+                              { id: uid('flt'), fieldId, operator: 'equals', value },
+                            ],
+                          }
+                        : v
+                    ),
+                  }));
+                  showToast('已在表格视图中添加钻取筛选');
+                }
+              }}
             />
           )}
 
@@ -2616,6 +2962,96 @@ export default function App() {
             showToast('已应用 AI 生成的筛选与排序规则');
           }}
           onClose={() => setNlQueryOpen(false)}
+        />
+      )}
+
+      {commandPaletteOpen && (
+        <CommandPaletteModal
+          open={commandPaletteOpen}
+          base={base}
+          activeTable={activeTable}
+          bases={baseSummaries}
+          onClose={() => setCommandPaletteOpen(false)}
+          onSelectTable={(tableId) => {
+            commit((prev) => ({ ...prev, activeTableId: tableId }), false);
+            setSelectedRecordIds(new Set());
+            setDetailRecordId(null);
+          }}
+          onSelectView={(viewId) => {
+            updateActiveTable((t) => ({ ...t, activeViewId: viewId }), false);
+          }}
+          onSwitchBase={(targetBaseId) => {
+            void handleSelectBase(targetBaseId);
+          }}
+          onOpenRecord={(tableId, recordId) => {
+            commit((prev) => ({ ...prev, activeTableId: tableId }), false);
+            setDetailRecordId(recordId);
+          }}
+          onCreateTable={handleCreateTable}
+          onOpenTemplates={() => setTemplatesOpen(true)}
+          onOpenAutomations={() => setAutomationsOpen(true)}
+          onOpenBackups={() => setJsonModalOpen(true)}
+          onOpenFindReplace={() => setFindReplaceOpen(true)}
+          onOpenAIClean={() => setAiCleanOpen(true)}
+          onOpenTodayFocus={() => setTodayFocusOpen(true)}
+          onOpenMembers={() => setMembersOpen(true)}
+          onOpenAITextToRecord={() => setAiRecordOpen(true)}
+          onOpenNLQuery={() => setNlQueryOpen(true)}
+        />
+      )}
+
+      {todayFocusOpen && (
+        <TodayFocusModal
+          base={base}
+          onToggleRecordComplete={(tableId, recordId, fieldId, nextValue) => {
+            const now = new Date().toISOString();
+            commit((prev) => ({
+              ...prev,
+              tables: prev.tables.map((t) =>
+                t.id !== tableId
+                  ? t
+                  : {
+                      ...t,
+                      records: t.records.map((r) =>
+                        r.id === recordId
+                          ? { ...r, values: { ...r.values, [fieldId]: nextValue }, updatedAt: now }
+                          : r
+                      ),
+                    }
+              ),
+            }));
+          }}
+          onJumpToRecord={(tableId, recordId) => {
+            commit((prev) => ({ ...prev, activeTableId: tableId }), false);
+            setDetailRecordId(recordId);
+          }}
+          onClose={() => setTodayFocusOpen(false)}
+        />
+      )}
+
+      {membersOpen && (
+        <MembersModal
+          members={base.members}
+          onChangeMembers={(next) => {
+            commit((prev) => ({
+              ...prev,
+              members: next,
+              activityLogs: appendLog(prev, '更新成员', `当前成员共 ${next.length} 人`),
+            }));
+          }}
+          onClose={() => setMembersOpen(false)}
+        />
+      )}
+
+      {aiCleanOpen && (
+        <AICleanModal
+          tableName={activeTable.name}
+          fields={orderedFields}
+          records={derivedRecords}
+          members={base.members}
+          allTables={base.tables}
+          onBatchUpdateCells={handleBatchUpdateCells}
+          onClose={() => setAiCleanOpen(false)}
         />
       )}
 

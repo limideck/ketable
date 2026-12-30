@@ -7,6 +7,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Sparkles,
   Trash2,
   Webhook,
   X,
@@ -19,7 +20,11 @@ import type {
   DataTable,
 } from '../types';
 import { formatDateTime, uid } from '../utils/tableEngine';
-import { rotateInboundTokenApi, triggerWebhookApi } from '../services/api';
+import {
+  generateAIDigestApi,
+  rotateInboundTokenApi,
+  triggerWebhookApi,
+} from '../services/api';
 
 interface AutomationsModalProps {
   baseId: string;
@@ -69,6 +74,10 @@ export function AutomationsModal({
   const [draftActionFieldId, setDraftActionFieldId] = useState('');
   const [draftActionValue, setDraftActionValue] = useState('');
   const [draftWebhookUrl, setDraftWebhookUrl] = useState('');
+  const [draftAutoDigest, setDraftAutoDigest] = useState(false);
+  const [digestPreview, setDigestPreview] = useState<string | null>(null);
+  const [digestLoading, setDigestLoading] = useState(false);
+  const [digestError, setDigestError] = useState('');
   const [formError, setFormError] = useState('');
   const [rotatingToken, setRotatingToken] = useState(false);
   const [copiedCurl, setCopiedCurl] = useState(false);
@@ -114,6 +123,8 @@ export function AutomationsModal({
       actionFieldId: draftAction !== 'webhook' ? draftActionFieldId : undefined,
       actionValue: draftAction === 'updateField' ? draftActionValue : undefined,
       webhookUrl: draftAction === 'webhook' ? draftWebhookUrl.trim() : undefined,
+      autoDigest:
+        draftTrigger === 'schedule' && draftAction === 'webhook' ? draftAutoDigest : undefined,
       runCount: 0,
     };
     onChangeAutomations([rule, ...automations]);
@@ -121,6 +132,7 @@ export function AutomationsModal({
     setDraftTriggerValue('');
     setDraftActionValue('');
     setDraftWebhookUrl('');
+    setDraftAutoDigest(false);
   };
 
   const handleTestWebhook = async (rule: AutomationRule) => {
@@ -354,6 +366,18 @@ export function AutomationsModal({
               )}
             </div>
 
+            {draftTrigger === 'schedule' && draftAction === 'webhook' && (
+              <label className="flex items-center gap-2 text-[12px] text-[#4E5969] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={draftAutoDigest}
+                  onChange={(e) => setDraftAutoDigest(e.target.checked)}
+                  className="w-3.5 h-3.5 accent-[#3370FF]"
+                />
+                <span>推送时由 AI 自动生成简报摘要（未配置 AI 时自动回退为统计汇总）</span>
+              </label>
+            )}
+
             {formError && <p className="text-[12px] text-[#C02E2E]">{formError}</p>}
 
             <div className="flex justify-end">
@@ -366,6 +390,58 @@ export function AutomationsModal({
               </button>
             </div>
           </form>
+
+          {/* AI Digest Preview */}
+          <div className="p-4 rounded-lg bg-[#F5F8FF] border border-[#D6E4FF] space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[13px] font-semibold text-[#1F2329]">
+                <Sparkles className="w-4 h-4 text-[#3370FF]" />
+                AI 日报 / 周报简报预览
+              </div>
+              <button
+                type="button"
+                disabled={digestLoading || !selectedTable}
+                onClick={async () => {
+                  if (!selectedTable) return;
+                  setDigestLoading(true);
+                  setDigestError('');
+                  try {
+                    const primary = selectedTable.fields.find((f) => f.isPrimary) ?? selectedTable.fields[0];
+                    const recentRows = selectedTable.records.slice(0, 12).map((r) => {
+                      const val = primary ? r.values[primary.id] : '';
+                      return typeof val === 'string' && val.trim() ? val.trim() : r.id;
+                    });
+                    const statsText = `数据表「${selectedTable.name}」共 ${selectedTable.records.length} 条记录，${selectedTable.fields.length} 个字段。`;
+                    const text = await generateAIDigestApi({
+                      baseTitle: selectedTable.name,
+                      tableName: selectedTable.name,
+                      statsText,
+                      recentRows,
+                    });
+                    setDigestPreview(text);
+                  } catch (err) {
+                    setDigestError(err instanceof Error ? err.message : '生成简报失败');
+                  } finally {
+                    setDigestLoading(false);
+                  }
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[#B3CCFF] bg-white hover:bg-[#EBF2FF] text-[12px] text-[#245BDB] disabled:opacity-50"
+              >
+                {digestLoading ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                立即生成预览
+              </button>
+            </div>
+            {digestError && <p className="text-[12px] text-[#C02E2E]">{digestError}</p>}
+            {digestPreview && (
+              <pre className="p-3 rounded-md bg-white border border-[#DEE0E3] text-[12px] text-[#1F2329] whitespace-pre-wrap leading-relaxed font-sans">
+                {digestPreview}
+              </pre>
+            )}
+          </div>
 
           {/* Existing Rules */}
           <div className="space-y-2">
@@ -449,6 +525,7 @@ export function AutomationsModal({
                         {rule.action === 'webhook' && <Webhook className="w-3 h-3" />}
                         动作：{ACTION_LABELS[rule.action]}
                         {actionField ? `（${actionField.name}）` : ''}
+                        {rule.autoDigest ? ' · 含 AI 简报' : ''}
                       </span>
                     </div>
 

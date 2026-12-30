@@ -216,6 +216,8 @@ interface GridViewProps {
   onChangeAggregation: (fieldId: string, agg: AggregationType) => void;
   onAddOption: (fieldId: string, option: SelectOption) => void;
   onBatchUpdateStatus?: (ids: string[], fieldId: string, value: CellValue) => void;
+  onAppendFilledRecords?: (rows: Array<Record<string, CellValue>>) => void;
+  onInsertRecordRelative?: (anchorRecordId: string, position: 'above' | 'below') => void;
 }
 
 const INDEX_COL_WIDTH = 76;
@@ -252,6 +254,8 @@ export function GridView({
   onChangeAggregation,
   onAddOption,
   onBatchUpdateStatus,
+  onAppendFilledRecords,
+  onInsertRecordRelative,
 }: GridViewProps) {
   const [activeCell, setActiveCell] = useState<{ recordId: string; fieldId: string } | null>(null);
   const [editingCell, setEditingCell] = useState<{ recordId: string; fieldId: string } | null>(null);
@@ -266,6 +270,14 @@ export function GridView({
   const [batchEditOpen, setBatchEditOpen] = useState(false);
   const [batchFieldId, setBatchFieldId] = useState<string>('');
   const [batchInputValue, setBatchInputValue] = useState<string>('');
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    recordId: string;
+    fieldId: string;
+    rowIdx: number;
+  } | null>(null);
+  const [mobileCardMode, setMobileCardMode] = useState(false);
 
   // Multi-cell range selection (flat / ungrouped mode)
   const [rangeAnchor, setRangeAnchor] = useState<{ rowIdx: number; colIdx: number } | null>(null);
@@ -277,11 +289,13 @@ export function GridView({
     fieldId: string;
     sourceRowIdx: number;
     currentRowIdx: number;
+    extraAppendCount: number;
   } | null>(null);
   const fillDragRef = useRef<{
     fieldId: string;
     sourceRowIdx: number;
     currentRowIdx: number;
+    extraAppendCount: number;
   } | null>(null);
 
   // Virtual scroll state
@@ -380,6 +394,31 @@ export function GridView({
     }, 1600);
   };
 
+  const getValidationError = (record: TableRecord, field: FieldSchema): string | null => {
+    const rule = field.validation;
+    if (!rule) return null;
+    const val = record.values[field.id];
+    const empty = isEmptyCell(val);
+    if (rule.required && empty) return `${field.name} 为必填字段`;
+    if (!empty && (field.type === 'number' || field.type === 'progress' || field.type === 'rating')) {
+      const n = Number(val);
+      if (Number.isFinite(n)) {
+        if (typeof rule.min === 'number' && n < rule.min) return `${field.name} 不能小于 ${rule.min}`;
+        if (typeof rule.max === 'number' && n > rule.max) return `${field.name} 不能大于 ${rule.max}`;
+      }
+    }
+    if (rule.unique && !empty) {
+      const key = getDisplayText(val, field, members, allTables);
+      const dupCount = records.reduce((acc, r) => {
+        const other = r.values[field.id];
+        if (isEmptyCell(other)) return acc;
+        return getDisplayText(other, field, members, allTables) === key ? acc + 1 : acc;
+      }, 0);
+      if (dupCount > 1) return `${field.name} 存在重复值「${key}」`;
+    }
+    return null;
+  };
+
   const startFillHandleDrag = (
     e: React.MouseEvent,
     field: FieldSchema,
@@ -388,7 +427,7 @@ export function GridView({
     e.preventDefault();
     e.stopPropagation();
     if (READONLY_TYPES.has(field.type) || groupField) return;
-    const initial = { fieldId: field.id, sourceRowIdx, currentRowIdx: sourceRowIdx };
+    const initial = { fieldId: field.id, sourceRowIdx, currentRowIdx: sourceRowIdx, extraAppendCount: 0 };
     fillDragRef.current = initial;
     setFillDrag(initial);
 
@@ -399,9 +438,26 @@ export function GridView({
       if (rowEl && rowEl.dataset.gridRow !== undefined) {
         const nextIdx = Number(rowEl.dataset.gridRow);
         if (Number.isInteger(nextIdx) && nextIdx >= 0 && nextIdx < flatRows.length) {
-          const updated = { ...fillDragRef.current, currentRowIdx: nextIdx };
+          const updated = { ...fillDragRef.current, currentRowIdx: nextIdx, extraAppendCount: 0 };
           fillDragRef.current = updated;
           setFillDrag(updated);
+        }
+      } else if (onAppendFilledRecords && flatRows.length > 0) {
+        const lastRowEl = document.querySelector(
+          `[data-grid-row="${flatRows.length - 1}"]`
+        ) as HTMLElement | null;
+        if (lastRowEl) {
+          const rect = lastRowEl.getBoundingClientRect();
+          if (ev.clientY > rect.bottom + 8) {
+            const extra = Math.min(20, Math.max(1, Math.floor((ev.clientY - rect.bottom) / rowHeightPx)));
+            const updated = {
+              ...fillDragRef.current,
+              currentRowIdx: flatRows.length - 1,
+              extraAppendCount: extra,
+            };
+            fillDragRef.current = updated;
+            setFillDrag(updated);
+          }
         }
       }
     };
@@ -413,7 +469,8 @@ export function GridView({
       const fd = fillDragRef.current;
       fillDragRef.current = null;
       setFillDrag(null);
-      if (!fd || fd.currentRowIdx === fd.sourceRowIdx) return;
+      if (!fd) return;
+      if (fd.currentRowIdx === fd.sourceRowIdx && fd.extraAppendCount === 0) return;
 
       const srcRow = flatRows[fd.sourceRowIdx]?.record;
       const targetField = fieldById.get(fd.fieldId);
@@ -421,20 +478,22 @@ export function GridView({
       const srcVal = srcRow.values[targetField.id];
       const updates: Array<{ recordId: string; fieldId: string; value: CellValue }> = [];
 
-      const step = fd.currentRowIdx > fd.sourceRowIdx ? 1 : -1;
-      for (
-        let r = fd.sourceRowIdx + step;
-        step > 0 ? r <= fd.currentRowIdx : r >= fd.currentRowIdx;
-        r += step
-      ) {
-        const targetRec = flatRows[r]?.record;
-        if (!targetRec) continue;
-        const delta = r - fd.sourceRowIdx;
-        updates.push({
-          recordId: targetRec.id,
-          fieldId: targetField.id,
-          value: computeAutofillValue(srcVal, targetField, delta),
-        });
+      if (fd.currentRowIdx !== fd.sourceRowIdx) {
+        const step = fd.currentRowIdx > fd.sourceRowIdx ? 1 : -1;
+        for (
+          let r = fd.sourceRowIdx + step;
+          step > 0 ? r <= fd.currentRowIdx : r >= fd.currentRowIdx;
+          r += step
+        ) {
+          const targetRec = flatRows[r]?.record;
+          if (!targetRec) continue;
+          const delta = r - fd.sourceRowIdx;
+          updates.push({
+            recordId: targetRec.id,
+            fieldId: targetField.id,
+            value: computeAutofillValue(srcVal, targetField, delta),
+          });
+        }
       }
       if (updates.length > 0) {
         applyBatchUpdates(updates);
@@ -443,6 +502,19 @@ export function GridView({
           setRangeAnchor({ rowIdx: fd.sourceRowIdx, colIdx });
           setRangeFocus({ rowIdx: fd.currentRowIdx, colIdx });
         }
+      }
+
+      if (fd.extraAppendCount > 0 && onAppendFilledRecords) {
+        const newRows: Array<Record<string, CellValue>> = [];
+        for (let k = 1; k <= fd.extraAppendCount; k++) {
+          const delta = flatRows.length - 1 - fd.sourceRowIdx + k;
+          newRows.push({
+            [targetField.id]: computeAutofillValue(srcVal, targetField, delta),
+          });
+        }
+        onAppendFilledRecords(newRows);
+        showTransientHint(`已填充 ${updates.length} 格并新增 ${newRows.length} 行`);
+      } else if (updates.length > 0) {
         showTransientHint(`已自动填充 ${updates.length} 个单元格`);
       }
     };
@@ -705,9 +777,25 @@ export function GridView({
       return;
     }
 
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'd') {
+      e.preventDefault();
+      if (!groupField && recordIdx > 0 && !READONLY_TYPES.has(field.type)) {
+        const above = flatRows[recordIdx - 1]?.record;
+        if (above) {
+          onUpdateCell(record.id, field.id, structuredClone(above.values[field.id]));
+          showTransientHint('已从上方单元格向下填充');
+          return;
+        }
+      }
+      onDuplicateRecords([record.id]);
+      showTransientHint('已向下复制当前记录');
+      return;
+    }
+
     if (e.key === 'Escape') {
       setRangeAnchor(null);
       setRangeFocus(null);
+      setContextMenu(null);
       return;
     }
 
@@ -725,6 +813,25 @@ export function GridView({
       } else {
         setEditingCell({ recordId: record.id, fieldId: field.id });
       }
+      return;
+    }
+
+    // Direct typing enters edit mode on editable text-like cells
+    if (
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      e.key.length === 1 &&
+      !READONLY_TYPES.has(field.type) &&
+      (field.type === 'text' || field.type === 'number' || field.type === 'url' || field.type === 'email' || field.type === 'phone')
+    ) {
+      e.preventDefault();
+      onUpdateCell(
+        record.id,
+        field.id,
+        field.type === 'number' ? (/\d|-/.test(e.key) ? Number(e.key) || 0 : null) : e.key
+      );
+      setEditingCell({ recordId: record.id, fieldId: field.id });
       return;
     }
 
@@ -785,11 +892,81 @@ export function GridView({
       onClick={() => {
         setHeaderMenuFieldId(null);
         setAggMenuFieldId(null);
+        setContextMenu(null);
       }}
     >
+      {/* Mobile card / table switcher */}
+      <div className="md:hidden flex items-center justify-between px-3 py-1.5 bg-[#FAFBFD] border-b border-[#EBEDF0] text-[12px]">
+        <span className="text-[#646A73] font-mono tabular-nums">共 {records.length} 条记录</span>
+        <div className="inline-flex rounded-md border border-[#DEE0E3] bg-white overflow-hidden">
+          <button
+            type="button"
+            onClick={() => setMobileCardMode(false)}
+            className={`px-2.5 py-1 ${!mobileCardMode ? 'bg-[#EBF2FF] text-[#245BDB] font-medium' : 'text-[#646A73]'}`}
+          >
+            表格
+          </button>
+          <button
+            type="button"
+            onClick={() => setMobileCardMode(true)}
+            className={`px-2.5 py-1 ${mobileCardMode ? 'bg-[#EBF2FF] text-[#245BDB] font-medium' : 'text-[#646A73]'}`}
+          >
+            卡片
+          </button>
+        </div>
+      </div>
+
+      {mobileCardMode && (
+        <div className="md:hidden flex-1 overflow-y-auto p-3 space-y-2.5 bg-[#F5F6F7]">
+          {records.map((rec) => {
+            const titleVal = primaryField
+              ? getDisplayText(rec.values[primaryField.id], primaryField, members, allTables)
+              : rec.id;
+            return (
+              <div
+                key={rec.id}
+                onClick={() => onOpenDetail(rec.id)}
+                className="p-3.5 rounded-lg bg-white border border-[#DEE0E3] shadow-xs space-y-2 active:bg-[#F5F6F7]"
+              >
+                <div className="text-[14px] font-semibold text-[#1F2329] truncate">
+                  {titleVal || '无标题记录'}
+                </div>
+                <div className="grid grid-cols-2 gap-x-3 gap-y-1.5">
+                  {visibleFields
+                    .filter((f) => f.id !== primaryField?.id)
+                    .slice(0, 6)
+                    .map((f) => (
+                      <div key={f.id} className="min-w-0">
+                        <div className="text-[11px] text-[#8F959E] truncate">{f.name}</div>
+                        <div className="text-[12.5px] text-[#1F2329] truncate">
+                          <CellDisplay
+                            field={f}
+                            value={rec.values[f.id]}
+                            members={members}
+                            allTables={allTables}
+                            compact
+                          />
+                        </div>
+                      </div>
+                    ))}
+                </div>
+              </div>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => onAddRecord()}
+            className="w-full py-2.5 rounded-lg border border-dashed border-[#C9CDD4] bg-white text-[13px] font-medium text-[#3370FF]"
+          >
+            + 添加新记录
+          </button>
+        </div>
+      )}
+
       {/* Scrollable grid canvas */}
       <div
         ref={scrollContainerRef}
+        className={mobileCardMode ? 'hidden md:block flex-1 overflow-auto relative' : 'flex-1 overflow-auto relative'}
         onScroll={(e) => {
           const el = e.currentTarget;
           if (!groupField && flatRows.length > VIRTUAL_THRESHOLD) {
@@ -799,7 +976,6 @@ export function GridView({
             }
           }
         }}
-        className="flex-1 overflow-auto relative"
       >
         <div style={{ minWidth: totalContentWidth }} className="flex flex-col min-h-full">
           {/* Header Row */}
@@ -1261,6 +1437,23 @@ export function GridView({
                                   onKeyDown={(e) =>
                                     handleCellKeyDown(e, currentRowIdx, fieldIdx, record, field)
                                   }
+                                  onContextMenu={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    setActiveCell({ recordId: record.id, fieldId: field.id });
+                                    const menuW = 196;
+                                    const menuH = 260;
+                                    const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
+                                    const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
+                                    setContextMenu({
+                                      x: Math.max(8, x),
+                                      y: Math.max(8, y),
+                                      recordId: record.id,
+                                      fieldId: field.id,
+                                      rowIdx: currentRowIdx,
+                                    });
+                                  }}
+                                  title={getValidationError(record, field) ?? undefined}
                                   className={`relative shrink-0 flex items-center border-r border-[#EBEDF0] outline-none select-none ${
                                     isReadOnly
                                       ? `cursor-default ${cellBg || 'bg-[#FAFBFD]'}`
@@ -1278,6 +1471,10 @@ export function GridView({
                                   } ${
                                     inFillPreview
                                       ? 'bg-[#EBF2FF]/60 outline-1 outline-dashed outline-[#3370FF] -outline-offset-1 z-[14]'
+                                      : ''
+                                  } ${
+                                    getValidationError(record, field) && !isEditing
+                                      ? 'ring-1 ring-inset ring-[#E5484D]/70 bg-[#FEECEC]/30'
                                       : ''
                                   } ${
                                     isEditing || isActive
@@ -1408,6 +1605,13 @@ export function GridView({
               })
             )}
 
+            {/* Preview rows when fill handle dragged past the bottom row */}
+            {fillDrag && fillDrag.extraAppendCount > 0 && (
+              <div className="bg-[#EBF2FF]/50 border-b border-dashed border-[#3370FF] px-4 py-1.5 text-[12px] text-[#245BDB] font-medium">
+                松开鼠标将自动追加 {fillDrag.extraAppendCount} 行并按规则填充…
+              </div>
+            )}
+
             {/* Quick Inline Add Record Row */}
             <button
               type="button"
@@ -1513,6 +1717,117 @@ export function GridView({
       {copyToast && (
         <div className="absolute top-12 right-4 z-50 px-3 py-1.5 rounded-md bg-[#1F2329] text-white text-[12px] shadow-md animate-fade-in-scale pointer-events-none">
           {copyToast}
+        </div>
+      )}
+
+      {/* Right-click Cell Context Menu */}
+      {contextMenu && (
+        <div
+          style={{ left: contextMenu.x, top: contextMenu.y }}
+          onClick={(e) => e.stopPropagation()}
+          className="fixed z-[90] w-48 bg-white border border-[#DEE0E3] rounded-lg shadow-[0_10px_28px_rgba(31,35,41,0.16)] py-1 text-[12.5px] text-[#1F2329] animate-fade-in-scale"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              onOpenDetail(contextMenu.recordId);
+              setContextMenu(null);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[#F5F6F7] flex items-center gap-2"
+          >
+            <Maximize2 className="w-3.5 h-3.5 text-[#646A73]" />
+            展开记录详情
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const rec = records.find((r) => r.id === contextMenu.recordId);
+              const fld = fieldById.get(contextMenu.fieldId);
+              if (rec && fld) {
+                const txt = getDisplayText(rec.values[fld.id], fld, members, allTables);
+                void navigator.clipboard?.writeText(txt).catch(() => {});
+                showTransientHint('已复制单元格内容');
+              }
+              setContextMenu(null);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[#F5F6F7] flex items-center gap-2"
+          >
+            <Copy className="w-3.5 h-3.5 text-[#646A73]" />
+            复制单元格内容
+          </button>
+          <div className="my-1 border-t border-[#EBEDF0]" />
+          {onInsertRecordRelative && (
+            <>
+              <button
+                type="button"
+                onClick={() => {
+                  onInsertRecordRelative(contextMenu.recordId, 'above');
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[#F5F6F7] flex items-center gap-2"
+              >
+                <Plus className="w-3.5 h-3.5 text-[#646A73]" />
+                在上方插入记录
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onInsertRecordRelative(contextMenu.recordId, 'below');
+                  setContextMenu(null);
+                }}
+                className="w-full px-3 py-1.5 text-left hover:bg-[#F5F6F7] flex items-center gap-2"
+              >
+                <Plus className="w-3.5 h-3.5 text-[#646A73]" />
+                在下方插入记录
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => {
+              onDuplicateRecords([contextMenu.recordId]);
+              setContextMenu(null);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[#F5F6F7] flex items-center gap-2"
+          >
+            <Copy className="w-3.5 h-3.5 text-[#646A73]" />
+            复制整条记录
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const fld = fieldById.get(contextMenu.fieldId);
+              if (fld && !READONLY_TYPES.has(fld.type)) {
+                onUpdateCell(
+                  contextMenu.recordId,
+                  fld.id,
+                  fld.type === 'checkbox'
+                    ? false
+                    : fld.type === 'multiSelect'
+                      ? []
+                      : fld.type === 'number' || fld.type === 'rating' || fld.type === 'progress'
+                        ? null
+                        : ''
+                );
+              }
+              setContextMenu(null);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[#F5F6F7] text-[#646A73]"
+          >
+            清空当前单元格
+          </button>
+          <div className="my-1 border-t border-[#EBEDF0]" />
+          <button
+            type="button"
+            onClick={() => {
+              onDeleteRecords([contextMenu.recordId]);
+              setContextMenu(null);
+            }}
+            className="w-full px-3 py-1.5 text-left hover:bg-[#FEECEC] text-[#C02E2E] flex items-center gap-2"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            删除此记录
+          </button>
         </div>
       )}
 

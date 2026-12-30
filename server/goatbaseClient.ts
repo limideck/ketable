@@ -101,17 +101,67 @@ export class GoatBaseAdapter {
     return !error;
   }
 
-  async loadBase(): Promise<BitableBase> {
-    const { data: bases, error: baseErr } = await this.client
+  async listBases(): Promise<
+    Array<{
+      id: string;
+      title: string;
+      isStarred: boolean;
+      tableCount: number;
+      recordCount: number;
+      updatedAt: string;
+    }>
+  > {
+    const { data: bases, error } = await this.client
       .from('bitable_bases')
-      .select('*')
-      .limit(1);
+      .select('id,title,is_starred,updated_at')
+      .order('updated_at', { ascending: false });
+    if (error || !bases) return [];
+    const results = [];
+    for (const b of bases) {
+      const { data: tbls } = await this.client
+        .from('bitable_tables')
+        .select('id')
+        .eq('base_id', b.id);
+      const tids = (tbls ?? []).map((t) => String(t.id));
+      let recordCount = 0;
+      if (tids.length > 0) {
+        const { count } = await this.client
+          .from('bitable_records')
+          .select('id', { count: 'exact', head: true })
+          .in('table_id', tids);
+        recordCount = count ?? 0;
+      }
+      results.push({
+        id: String(b.id),
+        title: String(b.title || '未命名多维表格'),
+        isStarred: toBool(b.is_starred),
+        tableCount: tids.length,
+        recordCount,
+        updatedAt: String(b.updated_at || new Date().toISOString()),
+      });
+    }
+    return results;
+  }
+
+  async loadBase(): Promise<BitableBase> {
+    return this.loadBaseById();
+  }
+
+  async loadBaseById(targetBaseId?: string): Promise<BitableBase> {
+    let query = this.client.from('bitable_bases').select('*');
+    if (targetBaseId) {
+      query = query.eq('id', targetBaseId);
+    }
+    const { data: bases, error: baseErr } = await query.limit(1);
 
     if (baseErr) {
       throw new Error(`GoatBase 读取 bitable_bases 失败: ${baseErr.message}`);
     }
 
     if (!bases || bases.length === 0) {
+      if (targetBaseId) {
+        throw new Error(`GoatBase 中未找到指定多维表格: ${targetBaseId}`);
+      }
       await this.replaceEntireBase(structuredClone(SEED_BASE));
       return structuredClone(SEED_BASE);
     }

@@ -23,8 +23,10 @@ import {
 } from './server/localStore';
 import {
   AIConfigError,
+  cleanFieldValuesWithAI,
   extractRecordFromText,
   generateCellText,
+  generateDigestWithAI,
   generateFormulaFromPrompt,
   generateTableFromPrompt,
   getAIStatus,
@@ -33,11 +35,16 @@ import {
 } from './server/aiClient';
 import { dispatchWebhook } from './server/automationEngine';
 import {
+  buildFullZipBuffer,
   createBackupSnapshot,
   deleteBackupSnapshot,
+  deleteOrphanUploads,
   ensureDailyBackup,
+  getWebDavStatus,
   listBackups,
+  listOrphanUploads,
   readBackupSnapshot,
+  syncZipToWebDav,
 } from './server/backupStore';
 import { startAutomationScheduler } from './server/scheduler';
 
@@ -100,6 +107,11 @@ async function bootstrap() {
     try {
       const gb = getActiveBackend();
       if (gb) {
+        const list = await gb.listBases();
+        if (list.length > 0) {
+          res.json({ mode: 'goatbase', bases: list });
+          return;
+        }
         const b = await gb.loadBase();
         res.json({
           mode: 'goatbase',
@@ -141,7 +153,7 @@ async function bootstrap() {
       const { baseId } = req.params;
       const gb = getActiveBackend();
       if (gb) {
-        const b = await gb.loadBase();
+        const b = await gb.loadBaseById(baseId);
         res.json({ mode: 'goatbase', base: b });
         return;
       }
@@ -335,6 +347,33 @@ async function bootstrap() {
     } catch (err) {
       res.status(400).json({
         error: err instanceof Error ? err.message : '上传文件失败',
+      });
+    }
+  });
+
+  // Orphan attachment scanner & safe cleanup (must precede /api/uploads/:filename)
+  app.get('/api/uploads/orphans', (_req, res) => {
+    try {
+      const orphans = listOrphanUploads();
+      const totalBytes = orphans.reduce((acc, o) => acc + o.size, 0);
+      res.json({ orphans, totalBytes });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : '扫描孤儿附件失败',
+      });
+    }
+  });
+
+  app.post('/api/uploads/orphans/cleanup', (req, res) => {
+    try {
+      const filenames = Array.isArray(req.body?.filenames)
+        ? req.body.filenames.filter((x: unknown): x is string => typeof x === 'string')
+        : [];
+      const result = deleteOrphanUploads(filenames);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : '清理孤儿附件失败',
       });
     }
   });
@@ -821,6 +860,182 @@ async function bootstrap() {
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : '删除快照失败',
+      });
+    }
+  });
+
+  // Full ZIP backup export (all bases + uploads)
+  app.get('/api/backups/export-zip', async (_req, res) => {
+    try {
+      const { buffer, filename } = await buildFullZipBuffer();
+      res.setHeader('Content-Type', 'application/zip');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(buffer);
+    } catch (err) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : '打包 ZIP 备份失败',
+      });
+    }
+  });
+
+  // WebDAV remote backup status & sync (credentials strictly server-side env)
+  app.get('/api/backups/webdav-status', (_req, res) => {
+    res.json(getWebDavStatus());
+  });
+
+  app.post('/api/backups/webdav-sync', async (_req, res) => {
+    try {
+      const result = await syncZipToWebDav();
+      res.json(result);
+    } catch (err) {
+      res.status(err instanceof Error && err.message.includes('尚未配置') ? 503 : 502).json({
+        error: err instanceof Error ? err.message : 'WebDAV 同步失败',
+      });
+    }
+  });
+
+  // Calendar .ics subscription feed (authenticated via timingSafeEqual inboundToken)
+  const escapeIcsText = (raw: string): string =>
+    raw
+      .replace(/\\/g, '\\\\')
+      .replace(/;/g, '\\;')
+      .replace(/,/g, '\\,')
+      .replace(/\r?\n/g, '\\n');
+
+  const compactDate = (iso: string): string => iso.slice(0, 10).replace(/-/g, '');
+
+  const addOneDayIso = (iso: string): string => {
+    const [y, m, d] = iso.slice(0, 10).split('-').map(Number);
+    const dt = new Date(Date.UTC(y, (m || 1) - 1, (d || 1) + 1));
+    return dt.toISOString().slice(0, 10);
+  };
+
+  app.get('/api/calendar/:baseId/:tableId.ics', (req, res) => {
+    try {
+      const { baseId, tableId } = req.params;
+      const base = readLocalBaseById(baseId);
+      if (!base) {
+        res.status(404).send('Base not found');
+        return;
+      }
+      const token = String(req.query.token || '').trim();
+      if (!base.inboundToken || !safeTokenEqual(token, base.inboundToken)) {
+        res.status(401).send('Invalid or missing subscription token');
+        return;
+      }
+      const tbl = base.tables.find((t) => t.id === tableId);
+      if (!tbl) {
+        res.status(404).send('Table not found');
+        return;
+      }
+      const reqFieldId = typeof req.query.fieldId === 'string' ? req.query.fieldId : '';
+      const dateField =
+        tbl.fields.find((f) => f.id === reqFieldId && (f.type === 'date' || f.type === 'dateRange')) ??
+        tbl.fields.find((f) => f.type === 'date' || f.type === 'dateRange');
+      if (!dateField) {
+        res.status(400).send('No date field in table');
+        return;
+      }
+      const primaryField = tbl.fields.find((f) => f.isPrimary) ?? tbl.fields[0];
+      const dtStamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+      const lines: string[] = [
+        'BEGIN:VCALENDAR',
+        'VERSION:2.0',
+        'PRODID:-//Personal Bitable//Calendar Feed//CN',
+        'CALSCALE:GREGORIAN',
+        'METHOD:PUBLISH',
+        `X-WR-CALNAME:${escapeIcsText(`${base.title} - ${tbl.name}`)}`,
+      ];
+
+      for (const rec of tbl.records) {
+        const raw = rec.values[dateField.id];
+        let startIso = '';
+        let endIso = '';
+        if (typeof raw === 'string' && /^\d{4}-\d{2}-\d{2}/.test(raw)) {
+          startIso = raw.slice(0, 10);
+          endIso = addOneDayIso(startIso);
+        } else if (raw && typeof raw === 'object' && 'start' in raw) {
+          const dr = raw as { start?: string; end?: string };
+          if (dr.start && /^\d{4}-\d{2}-\d{2}/.test(dr.start)) {
+            startIso = dr.start.slice(0, 10);
+            const rawEnd = dr.end && /^\d{4}-\d{2}-\d{2}/.test(dr.end) ? dr.end.slice(0, 10) : startIso;
+            endIso = addOneDayIso(rawEnd < startIso ? startIso : rawEnd);
+          }
+        }
+        if (!startIso) continue;
+        const summary = primaryField ? String(rec.values[primaryField.id] ?? '未命名记录') : rec.id;
+        lines.push('BEGIN:VEVENT');
+        lines.push(`UID:${rec.id}@bitable.local`);
+        lines.push(`DTSTAMP:${dtStamp}`);
+        lines.push(`DTSTART;VALUE=DATE:${compactDate(startIso)}`);
+        lines.push(`DTEND;VALUE=DATE:${compactDate(endIso)}`);
+        lines.push(`SUMMARY:${escapeIcsText(summary)}`);
+        lines.push('END:VEVENT');
+      }
+      lines.push('END:VCALENDAR');
+      res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
+      res.setHeader('Content-Disposition', `inline; filename="${tableId}.ics"`);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.send(lines.join('\r\n'));
+    } catch (err) {
+      res.status(500).send(err instanceof Error ? err.message : 'Calendar export failed');
+    }
+  });
+
+  // AI batch field cleaning / classification
+  app.post('/api/ai/clean-field', async (req, res) => {
+    try {
+      const instruction =
+        typeof req.body?.instruction === 'string' ? req.body.instruction.trim() : '';
+      const field = req.body?.field as FieldSchema | undefined;
+      const records = Array.isArray(req.body?.records)
+        ? (req.body.records as Array<{ id: string; currentValue: string; contextText: string }>)
+        : [];
+      if (!instruction) {
+        res.status(400).json({ error: '请输入清洗或分类规则描述' });
+        return;
+      }
+      if (!field || !field.id || !field.name) {
+        res.status(400).json({ error: '缺少目标字段定义' });
+        return;
+      }
+      const result = await cleanFieldValuesWithAI({ instruction, field, records });
+      res.json(result);
+    } catch (err) {
+      if (err instanceof AIConfigError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'AI 清洗失败',
+      });
+    }
+  });
+
+  // AI table digest report
+  app.post('/api/ai/digest', async (req, res) => {
+    try {
+      const baseTitle = typeof req.body?.baseTitle === 'string' ? req.body.baseTitle : '多维表格';
+      const tableName = typeof req.body?.tableName === 'string' ? req.body.tableName : '数据表';
+      const statsText = typeof req.body?.statsText === 'string' ? req.body.statsText : '';
+      const recentRows = Array.isArray(req.body?.recentRows)
+        ? req.body.recentRows.filter((x: unknown): x is string => typeof x === 'string')
+        : [];
+      const digest = await generateDigestWithAI({
+        baseTitle,
+        tableName,
+        statsText,
+        recentRows,
+      });
+      res.json({ digest });
+    } catch (err) {
+      if (err instanceof AIConfigError) {
+        res.status(err.statusCode).json({ error: err.message });
+        return;
+      }
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'AI 生成简报失败',
       });
     }
   });

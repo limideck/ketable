@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { BarChart3, Plus, Trash2, X } from 'lucide-react';
+import { BarChart3, GripVertical, Plus, Printer, Trash2, X } from 'lucide-react';
 import type {
   DashboardMetric,
   DashboardWidget,
@@ -8,9 +8,10 @@ import type {
   TableRecord,
   TableView,
   TeamMember,
+  TrendGranularity,
 } from '../types';
 import { OPTION_COLOR_MAP } from '../types';
-import { isEmptyCell, uid } from '../utils/tableEngine';
+import { isDateRange, isEmptyCell, uid } from '../utils/tableEngine';
 
 interface DashboardViewProps {
   fields: FieldSchema[];
@@ -19,6 +20,7 @@ interface DashboardViewProps {
   members: TeamMember[];
   onUpdateWidgets: (widgets: DashboardWidget[]) => void;
   onOpenDetail: (recordId: string) => void;
+  onJumpToGridFilter?: (fieldId: string, value: string) => void;
 }
 
 const CHART_PALETTE = [
@@ -37,6 +39,7 @@ const WIDGET_TYPE_LABELS: Record<DashboardWidgetType, string> = {
   bar: '横向柱状图',
   donut: '环形占比图',
   progress: '分组进度条',
+  trend: '日期趋势折线图',
 };
 
 const METRIC_LABELS: Record<DashboardMetric, string> = {
@@ -152,11 +155,15 @@ export function DashboardView({
   members,
   onUpdateWidgets,
   onOpenDetail,
+  onJumpToGridFilter,
 }: DashboardViewProps) {
   const widgets = view.dashboardWidgets ?? [];
   const primaryField = fields.find((f) => f.isPrimary) ?? fields[0];
   const groupableFields = fields.filter(
     (f) => f.type === 'select' || f.type === 'owner' || f.type === 'checkbox'
+  );
+  const dateFields = fields.filter(
+    (f) => f.type === 'date' || f.type === 'dateRange' || f.type === 'createdAt' || f.type === 'updatedAt'
   );
   const numericFields = fields.filter(
     (f) =>
@@ -170,9 +177,14 @@ export function DashboardView({
 
   const [addingOpen, setAddingOpen] = useState(false);
   const [hoverTip, setHoverTip] = useState<string | null>(null);
-  const [drilldown, setDrilldown] = useState<{ title: string; records: TableRecord[] } | null>(
-    null
-  );
+  const [dragWidgetId, setDragWidgetId] = useState<string | null>(null);
+  const [dragOverWidgetId, setDragOverWidgetId] = useState<string | null>(null);
+  const [drilldown, setDrilldown] = useState<{
+    title: string;
+    records: TableRecord[];
+    filterFieldId?: string;
+    filterValue?: string;
+  } | null>(null);
 
   // Add widget draft state
   const [draftTitle, setDraftTitle] = useState('');
@@ -180,6 +192,7 @@ export function DashboardView({
   const [draftMetric, setDraftMetric] = useState<DashboardMetric>('count');
   const [draftFieldId, setDraftFieldId] = useState<string>(groupableFields[0]?.id ?? '');
   const [draftValueFieldId, setDraftValueFieldId] = useState<string>(numericFields[0]?.id ?? '');
+  const [draftGranularity, setDraftGranularity] = useState<TrendGranularity>('day');
   const [draftSpan, setDraftSpan] = useState<3 | 4 | 6 | 12>(6);
 
   const handleOpenAdd = () => {
@@ -188,6 +201,7 @@ export function DashboardView({
     setDraftMetric('count');
     setDraftFieldId(groupableFields[0]?.id ?? '');
     setDraftValueFieldId(numericFields[0]?.id ?? '');
+    setDraftGranularity('day');
     setDraftSpan(6);
     setAddingOpen(true);
   };
@@ -207,12 +221,15 @@ export function DashboardView({
             : draftMetric === 'count'
               ? undefined
               : draftValueFieldId || numericFields[0]?.id
-          : draftFieldId || groupableFields[0]?.id,
+          : draftType === 'trend'
+            ? draftFieldId || dateFields[0]?.id
+            : draftFieldId || groupableFields[0]?.id,
       valueFieldId:
         draftType !== 'kpi' && (draftMetric === 'sum' || draftMetric === 'avg')
           ? draftValueFieldId || numericFields[0]?.id
           : undefined,
-      span: draftType === 'kpi' ? 3 : draftSpan,
+      ...(draftType === 'trend' ? { trendGranularity: draftGranularity } : {}),
+      span: draftType === 'kpi' ? 3 : draftType === 'trend' ? 12 : draftSpan,
     };
     onUpdateWidgets([...widgets, next]);
     setAddingOpen(false);
@@ -220,6 +237,23 @@ export function DashboardView({
 
   const handleDeleteWidget = (id: string) => {
     onUpdateWidgets(widgets.filter((w) => w.id !== id));
+  };
+
+  const handleCycleSpan = (w: DashboardWidget) => {
+    const order: Array<3 | 4 | 6 | 12> = [3, 4, 6, 12];
+    const nextSpan = order[(order.indexOf(w.span) + 1) % order.length];
+    onUpdateWidgets(widgets.map((x) => (x.id === w.id ? { ...x, span: nextSpan } : x)));
+  };
+
+  const handleReorderWidget = (sourceId: string, targetId: string) => {
+    if (sourceId === targetId) return;
+    const from = widgets.findIndex((w) => w.id === sourceId);
+    const to = widgets.findIndex((w) => w.id === targetId);
+    if (from < 0 || to < 0) return;
+    const next = [...widgets];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    onUpdateWidgets(next);
   };
 
   const spanClass = (span: number) => {
@@ -240,14 +274,24 @@ export function DashboardView({
               实时统计当前筛选视图下的 <span className="font-mono tabular-nums">{records.length}</span> 条记录（含公式与查找引用字段），点击图表色块可下钻查看明细
             </p>
           </div>
-          <button
-            type="button"
-            onClick={handleOpenAdd}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#3370FF] text-white text-[13px] font-medium hover:bg-[#245BDB] transition-colors"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            添加图表
-          </button>
+          <div className="flex items-center gap-2 print:hidden">
+            <button
+              type="button"
+              onClick={() => window.print()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-[#DEE0E3] bg-white text-[#1F2329] text-[13px] font-medium hover:bg-[#F5F6F7] transition-colors"
+            >
+              <Printer className="w-3.5 h-3.5 text-[#646A73]" />
+              打印 / PDF
+            </button>
+            <button
+              type="button"
+              onClick={handleOpenAdd}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-[#3370FF] text-white text-[13px] font-medium hover:bg-[#245BDB] transition-colors"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              添加图表
+            </button>
+          </div>
         </div>
 
         {widgets.length === 0 ? (
@@ -265,20 +309,55 @@ export function DashboardView({
               return (
                 <div
                   key={w.id}
-                  className={`${spanClass(w.span)} group bg-white rounded-xl border border-[#E4E6E9] p-4 flex flex-col`}
+                  draggable
+                  onDragStart={() => setDragWidgetId(w.id)}
+                  onDragOver={(e) => {
+                    if (!dragWidgetId || dragWidgetId === w.id) return;
+                    e.preventDefault();
+                    setDragOverWidgetId(w.id);
+                  }}
+                  onDrop={() => {
+                    if (dragWidgetId && dragWidgetId !== w.id) {
+                      handleReorderWidget(dragWidgetId, w.id);
+                    }
+                    setDragWidgetId(null);
+                    setDragOverWidgetId(null);
+                  }}
+                  onDragEnd={() => {
+                    setDragWidgetId(null);
+                    setDragOverWidgetId(null);
+                  }}
+                  className={`${spanClass(w.span)} group bg-white rounded-xl border p-4 flex flex-col transition-all ${
+                    dragOverWidgetId === w.id
+                      ? 'border-[#3370FF] ring-2 ring-[#3370FF]/20'
+                      : 'border-[#E4E6E9]'
+                  }`}
                 >
                   <div className="flex items-start justify-between gap-2 mb-3">
-                    <span className="text-[13px] font-medium text-[#646A73] truncate">
-                      {w.title}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleDeleteWidget(w.id)}
-                      className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#8F959E] hover:text-[#C02E2E] hover:bg-[#FEECEC] transition-all shrink-0"
-                      title="删除图表"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <GripVertical className="w-3.5 h-3.5 text-[#C9CDD4] opacity-0 group-hover:opacity-100 cursor-grab shrink-0 print:hidden" />
+                      <span className="text-[13px] font-medium text-[#646A73] truncate">
+                        {w.title}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-0.5 shrink-0 print:hidden">
+                      <button
+                        type="button"
+                        onClick={() => handleCycleSpan(w)}
+                        title="切换卡片宽度 (3/4/6/12 列)"
+                        className="opacity-0 group-hover:opacity-100 px-1.5 py-0.5 rounded text-[10.5px] font-mono text-[#8F959E] hover:text-[#3370FF] hover:bg-[#EBF2FF] transition-all"
+                      >
+                        {w.span}/12
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteWidget(w.id)}
+                        className="opacity-0 group-hover:opacity-100 p-1 rounded text-[#8F959E] hover:text-[#C02E2E] hover:bg-[#FEECEC] transition-all shrink-0"
+                        title="删除图表"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
 
                   {w.type === 'kpi' && (
@@ -300,6 +379,8 @@ export function DashboardView({
                         setDrilldown({
                           title: `${w.title} · ${bucket.label}`,
                           records: bucket.records,
+                          filterFieldId: targetField?.id,
+                          filterValue: bucket.key === '__empty__' ? undefined : bucket.key,
                         })
                       }
                       onHover={setHoverTip}
@@ -317,6 +398,8 @@ export function DashboardView({
                         setDrilldown({
                           title: `${w.title} · ${bucket.label}`,
                           records: bucket.records,
+                          filterFieldId: targetField?.id,
+                          filterValue: bucket.key === '__empty__' ? undefined : bucket.key,
                         })
                       }
                       onHover={setHoverTip}
@@ -333,8 +416,27 @@ export function DashboardView({
                         setDrilldown({
                           title: `${w.title} · ${bucket.label}`,
                           records: bucket.records,
+                          filterFieldId: targetField?.id,
+                          filterValue: bucket.key === '__empty__' ? undefined : bucket.key,
                         })
                       }
+                    />
+                  )}
+
+                  {w.type === 'trend' && (
+                    <TrendWidgetContent
+                      records={records}
+                      dateField={targetField ?? dateFields[0]}
+                      valueField={w.metric === 'count' ? undefined : valField}
+                      metric={w.metric}
+                      granularity={w.trendGranularity ?? 'day'}
+                      onDrill={(bucket) =>
+                        setDrilldown({
+                          title: `${w.title} · ${bucket.label}`,
+                          records: bucket.records,
+                        })
+                      }
+                      onHover={setHoverTip}
                     />
                   )}
                 </div>
@@ -361,16 +463,30 @@ export function DashboardView({
         >
           <div className="w-full max-w-lg bg-white rounded-xl border border-[#DEE0E3] shadow-xl overflow-hidden animate-fade-in-scale">
             <div className="flex items-center justify-between px-5 py-3.5 border-b border-[#EBEDF0]">
-              <div className="text-[14px] font-semibold text-[#1F2329]">
+              <div className="text-[14px] font-semibold text-[#1F2329] truncate pr-2">
                 {drilldown.title}（{drilldown.records.length} 条）
               </div>
-              <button
-                type="button"
-                onClick={() => setDrilldown(null)}
-                className="p-1 rounded hover:bg-[#F5F6F7] text-[#646A73]"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-2 shrink-0">
+                {onJumpToGridFilter && drilldown.filterFieldId && drilldown.filterValue && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onJumpToGridFilter(drilldown.filterFieldId!, drilldown.filterValue!);
+                      setDrilldown(null);
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-[#EBF2FF] text-[#245BDB] hover:bg-[#3370FF] hover:text-white text-[12px] font-medium transition-colors"
+                  >
+                    在表格中筛选
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setDrilldown(null)}
+                  className="p-1 rounded hover:bg-[#F5F6F7] text-[#646A73]"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
             <div className="max-h-80 overflow-y-auto divide-y divide-[#F2F3F5]">
               {drilldown.records.map((r) => (
@@ -459,7 +575,7 @@ export function DashboardView({
                 </div>
               </div>
 
-              {draftType !== 'kpi' && (
+              {draftType !== 'kpi' && draftType !== 'trend' && (
                 <div>
                   <label className="block text-[12px] font-medium text-[#646A73] mb-1">分组字段</label>
                   <select
@@ -473,6 +589,37 @@ export function DashboardView({
                       </option>
                     ))}
                   </select>
+                </div>
+              )}
+
+              {draftType === 'trend' && (
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[12px] font-medium text-[#646A73] mb-1">日期字段</label>
+                    <select
+                      value={dateFields.some((f) => f.id === draftFieldId) ? draftFieldId : (dateFields[0]?.id ?? '')}
+                      onChange={(e) => setDraftFieldId(e.target.value)}
+                      className="w-full px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white outline-none focus:border-[#3370FF]"
+                    >
+                      {dateFields.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[12px] font-medium text-[#646A73] mb-1">时间粒度</label>
+                    <select
+                      value={draftGranularity}
+                      onChange={(e) => setDraftGranularity(e.target.value as TrendGranularity)}
+                      className="w-full px-2.5 py-1.5 rounded-md border border-[#DEE0E3] bg-white outline-none focus:border-[#3370FF]"
+                    >
+                      <option value="day">按日</option>
+                      <option value="week">按周</option>
+                      <option value="month">按月</option>
+                    </select>
+                  </div>
                 </div>
               )}
 
@@ -792,3 +939,202 @@ function ProgressWidgetContent({
     </div>
   );
 }
+
+function bucketDateKey(dateStr: string, granularity: TrendGranularity): string {
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateStr.trim());
+  if (!m) return dateStr.trim().slice(0, 10);
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  if (granularity === 'month') {
+    return `${year}-${String(month).padStart(2, '0')}`;
+  }
+  if (granularity === 'week') {
+    const dt = new Date(year, month - 1, day);
+    const weekday = dt.getDay() || 7; // ISO Monday = 1..7
+    dt.setDate(dt.getDate() - (weekday - 1));
+    const y = dt.getFullYear();
+    const mo = String(dt.getMonth() + 1).padStart(2, '0');
+    const d = String(dt.getDate()).padStart(2, '0');
+    return `${y}-${mo}-${d}`;
+  }
+  return `${year}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+}
+
+function TrendWidgetContent({
+  records,
+  dateField,
+  valueField,
+  metric,
+  granularity,
+  onDrill,
+  onHover,
+}: {
+  records: TableRecord[];
+  dateField?: FieldSchema;
+  valueField?: FieldSchema;
+  metric: DashboardMetric;
+  granularity: TrendGranularity;
+  onDrill: (bucket: BucketRow) => void;
+  onHover: (tip: string | null) => void;
+}) {
+  const points = useMemo(() => {
+    if (!dateField) return [] as BucketRow[];
+    const map = new Map<string, TableRecord[]>();
+    for (const r of records) {
+      const raw = r.values[dateField.id];
+      let dateStr = '';
+      if (isDateRange(raw)) {
+        dateStr = raw.start || raw.end || '';
+      } else if (typeof raw === 'string') {
+        dateStr = raw;
+      }
+      if (!dateStr || !/^\d{4}-\d{2}-\d{2}/.test(dateStr.trim())) continue;
+      const key = bucketDateKey(dateStr, granularity);
+      const list = map.get(key) ?? [];
+      list.push(r);
+      map.set(key, list);
+    }
+    return [...map.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([key, recs]) => ({
+        key,
+        label: granularity === 'week' ? `${key} 周` : key,
+        value: computeMetricValue(recs, metric, valueField),
+        records: recs,
+        color: '#3370FF',
+      }));
+  }, [records, dateField, valueField, metric, granularity]);
+
+  if (!dateField) {
+    return (
+      <p className="text-[12.5px] text-[#8F959E] py-6 text-center">
+        请为该组件选择一个日期字段
+      </p>
+    );
+  }
+  if (points.length === 0) {
+    return (
+      <p className="text-[12.5px] text-[#8F959E] py-6 text-center">
+        当前日期字段暂无可统计的趋势数据
+      </p>
+    );
+  }
+
+  const width = 560;
+  const height = 190;
+  const padLeft = 44;
+  const padRight = 18;
+  const padTop = 18;
+  const padBottom = 34;
+  const innerW = width - padLeft - padRight;
+  const innerH = height - padTop - padBottom;
+
+  const maxVal = Math.max(1, ...points.map((p) => p.value));
+  const minVal = Math.min(0, ...points.map((p) => p.value));
+  const span = Math.max(1e-6, maxVal - minVal);
+
+  const coords = points.map((p, idx) => {
+    const x =
+      points.length === 1
+        ? padLeft + innerW / 2
+        : padLeft + (idx / (points.length - 1)) * innerW;
+    const y = padTop + innerH - ((p.value - minVal) / span) * innerH;
+    return { ...p, x, y };
+  });
+
+  const linePath = coords
+    .map((c, idx) => `${idx === 0 ? 'M' : 'L'} ${c.x.toFixed(1)} ${c.y.toFixed(1)}`)
+    .join(' ');
+  const areaPath =
+    coords.length > 1
+      ? `${linePath} L ${coords[coords.length - 1].x.toFixed(1)} ${(padTop + innerH).toFixed(1)} L ${coords[0].x.toFixed(1)} ${(padTop + innerH).toFixed(1)} Z`
+      : '';
+
+  const yTicks = [0, 0.5, 1].map((t) => ({
+    y: padTop + innerH - t * innerH,
+    val: minVal + t * span,
+  }));
+
+  const labelStep = Math.max(1, Math.ceil(coords.length / 7));
+
+  return (
+    <div className="w-full overflow-x-auto">
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        className="w-full h-auto min-w-[340px]"
+        role="img"
+        aria-label="日期趋势折线图"
+      >
+        {/* Horizontal gridlines */}
+        {yTicks.map((t, i) => (
+          <g key={i}>
+            <line
+              x1={padLeft}
+              y1={t.y}
+              x2={width - padRight}
+              y2={t.y}
+              stroke="#EBEDF0"
+              strokeDasharray={i === 0 ? undefined : '3 3'}
+            />
+            <text
+              x={padLeft - 8}
+              y={t.y + 4}
+              textAnchor="end"
+              className="fill-[#8F959E] text-[10px] font-mono"
+            >
+              {Math.round(t.val * 10) / 10}
+            </text>
+          </g>
+        ))}
+
+        {areaPath && (
+          <path d={areaPath} fill="#3370FF" fillOpacity={0.08} />
+        )}
+
+        <path
+          d={linePath}
+          fill="none"
+          stroke="#3370FF"
+          strokeWidth={2}
+          strokeLinejoin="round"
+          strokeLinecap="round"
+        />
+
+        {coords.map((c, idx) => {
+          const valText = formatMetric(c.value, metric, valueField);
+          const showLabel = idx % labelStep === 0 || idx === coords.length - 1;
+          return (
+            <g key={c.key}>
+              <circle
+                cx={c.x}
+                cy={c.y}
+                r={4.2}
+                fill="#FFFFFF"
+                stroke="#3370FF"
+                strokeWidth={2}
+                className="cursor-pointer hover:fill-[#3370FF] transition-colors"
+                onClick={() => onDrill(c)}
+                onMouseEnter={() =>
+                  onHover(`${c.label}: ${valText} (${c.records.length} 条)`)
+                }
+                onMouseLeave={() => onHover(null)}
+              />
+              {showLabel && (
+                <text
+                  x={c.x}
+                  y={height - 12}
+                  textAnchor="middle"
+                  className="fill-[#646A73] text-[10px] font-mono"
+                >
+                  {granularity === 'month' ? c.key : c.key.slice(5)}
+                </text>
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+

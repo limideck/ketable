@@ -13,6 +13,7 @@ import {
   diffDays,
   isDateRange,
   parseLocalDate,
+  toISODate,
 } from '../utils/tableEngine';
 import { MemberAvatar } from './CellRenderer';
 
@@ -59,7 +60,8 @@ export function GanttView({
   const ownerField = fields.find((f) => f.type === 'owner');
   const progressField = fields.find((f) => f.type === 'progress');
 
-  const todayStr = '2026-12-30';
+  const [dragTooltip, setDragTooltip] = useState<{ label: string; x: number; y: number } | null>(null);
+  const todayStr = useMemo(() => toISODate(new Date()), []);
 
   const { rangeStart, totalDays, dayHeaders } = useMemo(() => {
     let minDate = '2026-12-12';
@@ -153,6 +155,13 @@ export function GanttView({
         nextEnd = candidate >= dragRef.current.origStart ? candidate : dragRef.current.origStart;
       }
 
+      const dur = Math.max(1, diffDays(nextStart, nextEnd) + 1);
+      setDragTooltip({
+        label: `${nextStart.slice(5)} ~ ${nextEnd.slice(5)}（${dur} 天）`,
+        x: Math.min(ev.clientX + 12, window.innerWidth - 190),
+        y: Math.max(12, ev.clientY - 36),
+      });
+
       onUpdateCell(dragRef.current.recordId, dateField.id, {
         start: nextStart,
         end: nextEnd,
@@ -163,6 +172,7 @@ export function GanttView({
       const wasMoved = moved;
       const targetId = dragRef.current?.recordId;
       dragRef.current = null;
+      setDragTooltip(null);
       document.removeEventListener('mousemove', onMove);
       document.removeEventListener('mouseup', onUp);
       if (!wasMoved && targetId) {
@@ -354,7 +364,24 @@ export function GanttView({
                   style={{ height: ROW_HEIGHT }}
                   className="relative border-b border-[#EBEDF0]"
                 >
-                  {hasRange && (
+                  {hasRange && rangeVal.start === rangeVal.end ? (
+                    <div
+                      onMouseDown={(e) =>
+                        startBarDrag(e, rec.id, 'move', rangeVal.start, rangeVal.end)
+                      }
+                      style={{ left: barLeft + dayWidth / 2 - 10 }}
+                      title={`里程碑：${title} (${rangeVal.start})`}
+                      className="group absolute top-[12px] w-5 h-5 flex items-center justify-center cursor-grab active:cursor-grabbing z-10"
+                    >
+                      <span
+                        style={{ backgroundColor: barColor }}
+                        className="w-3.5 h-3.5 rotate-45 rounded-[2px] border-2 border-white shadow-sm block group-hover:scale-115 transition-transform"
+                      />
+                      <span className="absolute left-6 whitespace-nowrap text-[11px] font-medium text-[#1F2329] bg-white/95 border border-[#EBEDF0] rounded px-1.5 py-0.5 shadow-xs">
+                        ◆ {title}
+                      </span>
+                    </div>
+                  ) : hasRange ? (
                     <div
                       onMouseDown={(e) =>
                         startBarDrag(e, rec.id, 'move', rangeVal.start, rangeVal.end)
@@ -394,13 +421,22 @@ export function GanttView({
                         className="absolute right-0 top-0 bottom-0 w-2 cursor-ew-resize hover:bg-white/35"
                       />
                     </div>
-                  )}
+                  ) : null}
                 </div>
               );
             })}
           </div>
         </div>
       </div>
+
+      {dragTooltip && (
+        <div
+          style={{ left: dragTooltip.x, top: dragTooltip.y }}
+          className="fixed z-[90] px-2.5 py-1 rounded-md bg-[#1F2329] text-white text-[11.5px] font-mono shadow-lg pointer-events-none"
+        >
+          {dragTooltip.label}
+        </div>
+      )}
     </div>
   );
 }

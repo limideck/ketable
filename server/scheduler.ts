@@ -1,4 +1,5 @@
 import type { AutomationRule, BitableBase } from '../src/types';
+import { generateDigestWithAI } from './aiClient';
 import { dispatchWebhook } from './automationEngine';
 import { listLocalBases, readLocalBaseById, writeLocalBase } from './localStore';
 
@@ -22,6 +23,35 @@ function shouldFireRule(rule: AutomationRule, now: Date): boolean {
   return true;
 }
 
+function buildTableStatsSummary(tbl: BitableBase['tables'][number]): {
+  statsText: string;
+  recentRows: string[];
+} {
+  const today = new Date().toISOString().slice(0, 10);
+  let overdue = 0;
+  let dueToday = 0;
+  const dateField = tbl.fields.find((f) => f.type === 'date' || f.type === 'dateRange');
+  const primaryField = tbl.fields.find((f) => f.isPrimary) ?? tbl.fields[0];
+
+  const recentRows = tbl.records.slice(0, 25).map((r) => {
+    const title = primaryField ? String(r.values[primaryField.id] ?? '(无标题)') : r.id;
+    let dateStr = '';
+    if (dateField) {
+      const raw = r.values[dateField.id];
+      if (typeof raw === 'string') dateStr = raw.slice(0, 10);
+      else if (raw && typeof raw === 'object' && 'end' in raw) dateStr = String((raw as { end?: string }).end ?? '').slice(0, 10);
+    }
+    if (dateStr) {
+      if (dateStr < today) overdue++;
+      else if (dateStr === today) dueToday++;
+    }
+    return `- ${title}${dateStr ? ` (日期: ${dateStr})` : ''}`;
+  });
+
+  const statsText = `总记录 ${tbl.records.length} 条，今日到期 ${dueToday} 条，已逾期日期 ${overdue} 条`;
+  return { statsText, recentRows };
+}
+
 async function runTick(): Promise<void> {
   const now = new Date();
   let bases;
@@ -42,6 +72,20 @@ async function runTick(): Promise<void> {
       if (!tbl) continue;
 
       if (rule.action === 'webhook' && rule.webhookUrl) {
+        const { statsText, recentRows } = buildTableStatsSummary(tbl);
+        let message = `定时提醒：「${tbl.name}」${statsText}。`;
+        if (rule.autoDigest) {
+          try {
+            message = await generateDigestWithAI({
+              baseTitle: base.title,
+              tableName: tbl.name,
+              statsText,
+              recentRows,
+            });
+          } catch {
+            // Fall back to deterministic stats summary if AI is unconfigured or unavailable
+          }
+        }
         const res = await dispatchWebhook({
           url: rule.webhookUrl,
           payload: {
@@ -51,7 +95,7 @@ async function runTick(): Promise<void> {
             tableName: tbl.name,
             recordCount: tbl.records.length,
             timestamp: now.toISOString(),
-            message: `定时提醒：「${tbl.name}」当前共有 ${tbl.records.length} 条记录。`,
+            message,
           },
         });
         rule.lastRunAt = now.toISOString();

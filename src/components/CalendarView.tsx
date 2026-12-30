@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronLeft, ChevronRight, Plus } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, Link2, Plus } from 'lucide-react';
 import type {
   CellValue,
   DateRangeValue,
@@ -13,6 +13,9 @@ import { addDays, diffDays, isDateRange, toISODate } from '../utils/tableEngine'
 import { MemberAvatar } from './CellRenderer';
 
 interface CalendarViewProps {
+  baseId?: string;
+  tableId?: string;
+  inboundToken?: string;
   fields: FieldSchema[];
   records: TableRecord[];
   view: TableView;
@@ -57,6 +60,9 @@ function getWeekDays(anchor: Date): Date[] {
 }
 
 export function CalendarView({
+  baseId,
+  tableId,
+  inboundToken,
   fields,
   records,
   view,
@@ -90,6 +96,7 @@ export function CalendarView({
   });
   const [dragRecordId, setDragRecordId] = useState<string | null>(null);
   const [dragOverDate, setDragOverDate] = useState<string | null>(null);
+  const [copiedIcs, setCopiedIcs] = useState(false);
 
   const todayIso = toISODate(new Date());
 
@@ -252,6 +259,32 @@ export function CalendarView({
             </select>
           </div>
 
+          {baseId && tableId && inboundToken && activeDateField && (
+            <button
+              type="button"
+              onClick={async () => {
+                const origin = typeof window !== 'undefined' ? window.location.origin : '';
+                const url = `${origin}/api/calendar/${encodeURIComponent(baseId)}/${encodeURIComponent(tableId)}.ics?fieldId=${encodeURIComponent(activeDateField.id)}&token=${encodeURIComponent(inboundToken)}`;
+                await navigator.clipboard?.writeText(url).catch(() => {});
+                setCopiedIcs(true);
+                window.setTimeout(() => setCopiedIcs(false), 1800);
+              }}
+              title="复制 iCalendar (.ics) 订阅地址，可添加到 Apple / Google / Outlook 日历"
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[#DEE0E3] bg-white hover:bg-[#EBF2FF] hover:text-[#245BDB] text-[12px] text-[#646A73] transition-colors shrink-0"
+            >
+              {copiedIcs ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-[#1FA862]" />
+                  已复制订阅
+                </>
+              ) : (
+                <>
+                  <Link2 className="w-3.5 h-3.5" />
+                  订阅 .ics
+                </>
+              )}
+            </button>
+          )}
           <div className="inline-flex rounded-md border border-[#DEE0E3] overflow-hidden text-[12.5px]">
             <button
               type="button"
