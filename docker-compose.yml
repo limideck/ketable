@@ -1,0 +1,26 @@
+services:
+  bitable:
+    build:
+      context: .
+      args:
+        VITE_BASE_PATH: ${VITE_BASE_PATH:-/}
+    container_name: personal-bitable
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3000}:3000"
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      APP_BASE_PATH: ${APP_BASE_PATH:-/}
+      # Optional GoatBase backend (leave empty for local JSON persistence)
+      GOATBASE_URL: ${GOATBASE_URL:-}
+      GOATBASE_SERVICE_ROLE_KEY: ${GOATBASE_SERVICE_ROLE_KEY:-}
+      GOATBASE_DB: ${GOATBASE_DB:-sqlite}
+      # Optional OpenAI-compatible AI endpoint (supports local Ollama via host.docker.internal)
+      AI_BASE_URL: ${AI_BASE_URL:-}
+      AI_API_KEY: ${AI_API_KEY:-}
+      AI_MODEL: ${AI_MODEL:-}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/app/data

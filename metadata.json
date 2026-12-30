@@ -1,0 +1,6 @@
+{
+  "name": "多维表格 Bitable",
+  "description": "类似飞书多维表格的前端工作台，支持表格、看板、画册、甘特图与表单多视图切换，内建筛选、分组、排序、拖拽调整、汇总统计与本地 JSON 导入导出。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

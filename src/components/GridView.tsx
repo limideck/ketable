@@ -1,0 +1,1099 @@
+import React, { useMemo, useRef, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  CornerDownRight,
+  EyeOff,
+  GripVertical,
+  Group,
+  Maximize2,
+  MoreHorizontal,
+  Plus,
+  Settings2,
+  Trash2,
+} from 'lucide-react';
+import type {
+  AggregationType,
+  CellValue,
+  DataTable,
+  FieldSchema,
+  SelectOption,
+  TableRecord,
+  TableView,
+  TeamMember,
+} from '../types';
+import { AGGREGATION_LABELS, OPTION_COLOR_MAP } from '../types';
+import {
+  computeAggregation,
+  getAllowedAggregations,
+  isEmptyCell,
+  matchFilter,
+} from '../utils/tableEngine';
+import { FieldTypeIcon } from './FieldIcon';
+import { CellDisplay, CellEditor } from './CellRenderer';
+
+const READONLY_TYPES = new Set<FieldSchema['type']>([
+  'formula',
+  'lookup',
+  'autoNumber',
+  'createdAt',
+  'updatedAt',
+]);
+
+function flattenHierarchy(
+  records: TableRecord[],
+  collapsedParents: Set<string>
+): Array<{ record: TableRecord; depth: number; childCount: number }> {
+  const presentIds = new Set(records.map((r) => r.id));
+  const childrenMap = new Map<string, TableRecord[]>();
+  const roots: TableRecord[] = [];
+
+  for (const r of records) {
+    if (r.parentId && presentIds.has(r.parentId) && r.parentId !== r.id) {
+      const list = childrenMap.get(r.parentId) ?? [];
+      list.push(r);
+      childrenMap.set(r.parentId, list);
+    } else {
+      roots.push(r);
+    }
+  }
+
+  const out: Array<{ record: TableRecord; depth: number; childCount: number }> = [];
+  const visited = new Set<string>();
+  const walk = (rec: TableRecord, depth: number) => {
+    if (visited.has(rec.id)) return;
+    visited.add(rec.id);
+    const kids = childrenMap.get(rec.id) ?? [];
+    out.push({ record: rec, depth, childCount: kids.length });
+    if (kids.length > 0 && !collapsedParents.has(rec.id)) {
+      for (const kid of kids) {
+        walk(kid, Math.min(depth + 1, 3));
+      }
+    }
+  };
+  for (const root of roots) walk(root, 0);
+  return out;
+}
+
+interface GridViewProps {
+  fields: FieldSchema[];
+  visibleFields: FieldSchema[];
+  records: TableRecord[];
+  view: TableView;
+  members: TeamMember[];
+  allTables: DataTable[];
+  selectedRecordIds: Set<string>;
+  aiLoadingKeys?: Set<string>;
+  onTriggerAI?: (recordId: string, field: FieldSchema) => void;
+  onToggleSelectRecord: (id: string) => void;
+  onToggleSelectAll: () => void;
+  onClearSelection: () => void;
+  onUpdateCell: (recordId: string, fieldId: string, value: CellValue) => void;
+  onAddRecord: (preset?: Record<string, CellValue>) => void;
+  onDeleteRecords: (ids: string[]) => void;
+  onDuplicateRecords: (ids: string[]) => void;
+  onOpenDetail: (recordId: string) => void;
+  onResizeField: (fieldId: string, width: number) => void;
+  onReorderFields: (sourceId: string, targetId: string) => void;
+  onReorderRecords?: (sourceId: string, targetId: string) => void;
+  onAddSubtask?: (parentId: string) => void;
+  onOpenAddField: () => void;
+  onOpenEditField: (field: FieldSchema) => void;
+  onDeleteField: (fieldId: string) => void;
+  onHideField: (fieldId: string) => void;
+  onSortByField: (fieldId: string, dir: 'asc' | 'desc') => void;
+  onGroupByField: (fieldId: string | null) => void;
+  onChangeAggregation: (fieldId: string, agg: AggregationType) => void;
+  onAddOption: (fieldId: string, option: SelectOption) => void;
+  onBatchUpdateStatus?: (ids: string[], fieldId: string, value: CellValue) => void;
+}
+
+const INDEX_COL_WIDTH = 76;
+
+export function GridView({
+  fields,
+  visibleFields,
+  records,
+  view,
+  members,
+  allTables,
+  selectedRecordIds,
+  aiLoadingKeys,
+  onTriggerAI,
+  onToggleSelectRecord,
+  onToggleSelectAll,
+  onClearSelection,
+  onUpdateCell,
+  onAddRecord,
+  onDeleteRecords,
+  onDuplicateRecords,
+  onOpenDetail,
+  onResizeField,
+  onReorderFields,
+  onReorderRecords,
+  onAddSubtask,
+  onOpenAddField,
+  onOpenEditField,
+  onDeleteField,
+  onHideField,
+  onSortByField,
+  onGroupByField,
+  onChangeAggregation,
+  onAddOption,
+  onBatchUpdateStatus,
+}: GridViewProps) {
+  const [activeCell, setActiveCell] = useState<{ recordId: string; fieldId: string } | null>(null);
+  const [editingCell, setEditingCell] = useState<{ recordId: string; fieldId: string } | null>(null);
+  const [headerMenuFieldId, setHeaderMenuFieldId] = useState<string | null>(null);
+  const [aggMenuFieldId, setAggMenuFieldId] = useState<string | null>(null);
+  const [dragColId, setDragColId] = useState<string | null>(null);
+  const [dragOverColId, setDragOverColId] = useState<string | null>(null);
+  const [dragRowId, setDragRowId] = useState<string | null>(null);
+  const [dragOverRowId, setDragOverRowId] = useState<string | null>(null);
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
+  const [collapsedParents, setCollapsedParents] = useState<Set<string>>(new Set());
+  const [batchStatusOpen, setBatchStatusOpen] = useState(false);
+
+  const toggleParentCollapse = (id: string) => {
+    setCollapsedParents((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const conditionalFormats = view.conditionalFormats ?? [];
+  const fieldById = useMemo(() => new Map(fields.map((f) => [f.id, f])), [fields]);
+
+  const getRowHighlightBg = (rec: TableRecord): string => {
+    for (const rule of conditionalFormats) {
+      if (rule.scope !== 'row') continue;
+      if (matchFilter(rec, rule, fieldById.get(rule.fieldId), members, allTables)) {
+        return OPTION_COLOR_MAP[rule.bgColor]?.bg ?? '';
+      }
+    }
+    return '';
+  };
+
+  const getCellHighlightBg = (rec: TableRecord, fieldId: string): string => {
+    for (const rule of conditionalFormats) {
+      if (rule.scope !== 'cell' || rule.fieldId !== fieldId) continue;
+      if (matchFilter(rec, rule, fieldById.get(rule.fieldId), members, allTables)) {
+        return OPTION_COLOR_MAP[rule.bgColor]?.bg ?? '';
+      }
+    }
+    return '';
+  };
+
+  const resizeStateRef = useRef<{
+    fieldId: string;
+    startX: number;
+    startWidth: number;
+  } | null>(null);
+
+  const rowHeightPx =
+    view.rowHeight === 'compact' ? 36 : view.rowHeight === 'tall' ? 68 : 44;
+
+  const primaryField = visibleFields[0];
+  const groupField = view.groupByFieldId
+    ? fields.find((f) => f.id === view.groupByFieldId)
+    : undefined;
+
+  const groupedSections = useMemo(() => {
+    if (!groupField) {
+      return [{ key: '__all__', label: '', colorDot: '', records, presetValue: undefined as CellValue }];
+    }
+
+    const buckets = new Map<string, { label: string; colorDot: string; records: TableRecord[]; presetValue: CellValue }>();
+
+    if (groupField.type === 'select' && groupField.options) {
+      for (const opt of groupField.options) {
+        buckets.set(opt.id, {
+          label: opt.label,
+          colorDot: OPTION_COLOR_MAP[opt.color]?.dot ?? 'bg-[#86909C]',
+          records: [],
+          presetValue: opt.id,
+        });
+      }
+    }
+
+    const emptyRecords: TableRecord[] = [];
+
+    for (const rec of records) {
+      const val = rec.values[groupField.id];
+      if (isEmptyCell(val)) {
+        emptyRecords.push(rec);
+        continue;
+      }
+
+      if (groupField.type === 'select') {
+        const key = String(val);
+        if (!buckets.has(key)) {
+          const opt = groupField.options?.find((o) => o.id === key);
+          buckets.set(key, {
+            label: opt?.label ?? key,
+            colorDot: opt ? OPTION_COLOR_MAP[opt.color]?.dot : 'bg-[#86909C]',
+            records: [],
+            presetValue: key,
+          });
+        }
+        buckets.get(key)!.records.push(rec);
+      } else if (groupField.type === 'owner') {
+        const key = String(val);
+        const mem = members.find((m) => m.id === key);
+        if (!buckets.has(key)) {
+          buckets.set(key, {
+            label: mem?.name ?? key,
+            colorDot: '',
+            records: [],
+            presetValue: key,
+          });
+        }
+        buckets.get(key)!.records.push(rec);
+      } else if (groupField.type === 'checkbox') {
+        const key = val ? 'checked' : 'unchecked';
+        if (!buckets.has(key)) {
+          buckets.set(key, {
+            label: val ? '已勾选' : '未勾选',
+            colorDot: val ? 'bg-[#1FA862]' : 'bg-[#86909C]',
+            records: [],
+            presetValue: Boolean(val),
+          });
+        }
+        buckets.get(key)!.records.push(rec);
+      } else {
+        const key = String(val);
+        if (!buckets.has(key)) {
+          buckets.set(key, {
+            label: key,
+            colorDot: 'bg-[#86909C]',
+            records: [],
+            presetValue: key,
+          });
+        }
+        buckets.get(key)!.records.push(rec);
+      }
+    }
+
+    const list = Array.from(buckets.entries()).map(([key, data]) => ({
+      key,
+      ...data,
+    }));
+
+    if (emptyRecords.length > 0) {
+      list.push({
+        key: '__empty__',
+        label: '未分组 / 为空',
+        colorDot: 'bg-[#C9CDD4]',
+        records: emptyRecords,
+        presetValue: null,
+      });
+    }
+
+    return list;
+  }, [groupField, records, members]);
+
+  const startResize = (e: React.MouseEvent, field: FieldSchema) => {
+    e.preventDefault();
+    e.stopPropagation();
+    resizeStateRef.current = {
+      fieldId: field.id,
+      startX: e.clientX,
+      startWidth: field.width,
+    };
+
+    const onMove = (ev: MouseEvent) => {
+      if (!resizeStateRef.current) return;
+      const delta = ev.clientX - resizeStateRef.current.startX;
+      const nextWidth = Math.max(80, Math.min(600, resizeStateRef.current.startWidth + delta));
+      onResizeField(resizeStateRef.current.fieldId, nextWidth);
+    };
+
+    const onUp = () => {
+      resizeStateRef.current = null;
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', onUp);
+      document.body.style.cursor = '';
+    };
+
+    document.body.style.cursor = 'col-resize';
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', onUp);
+  };
+
+  const allSelected =
+    records.length > 0 && records.every((r) => selectedRecordIds.has(r.id));
+
+  const firstSelectField = fields.find((f) => f.type === 'select');
+
+  const handleCellKeyDown = (
+    e: React.KeyboardEvent,
+    recordIdx: number,
+    fieldIdx: number,
+    record: TableRecord,
+    field: FieldSchema
+  ) => {
+    if (editingCell) return;
+
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (READONLY_TYPES.has(field.type)) return;
+      if (field.type === 'checkbox') {
+        onUpdateCell(record.id, field.id, !record.values[field.id]);
+      } else {
+        setEditingCell({ recordId: record.id, fieldId: field.id });
+      }
+      return;
+    }
+
+    if (e.key === 'ArrowRight' || e.key === 'Tab') {
+      if (fieldIdx < visibleFields.length - 1) {
+        e.preventDefault();
+        setActiveCell({ recordId: record.id, fieldId: visibleFields[fieldIdx + 1].id });
+      }
+    } else if (e.key === 'ArrowLeft') {
+      if (fieldIdx > 0) {
+        e.preventDefault();
+        setActiveCell({ recordId: record.id, fieldId: visibleFields[fieldIdx - 1].id });
+      }
+    } else if (e.key === 'ArrowDown') {
+      if (recordIdx < records.length - 1) {
+        e.preventDefault();
+        setActiveCell({ recordId: records[recordIdx + 1].id, fieldId: field.id });
+      }
+    } else if (e.key === 'ArrowUp') {
+      if (recordIdx > 0) {
+        e.preventDefault();
+        setActiveCell({ recordId: records[recordIdx - 1].id, fieldId: field.id });
+      }
+    }
+  };
+
+  const totalContentWidth =
+    INDEX_COL_WIDTH + visibleFields.reduce((acc, f) => acc + f.width, 0) + 44;
+
+  const toggleGroupCollapse = (key: string) => {
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  let globalRowIndex = 0;
+
+  return (
+    <div
+      className="relative flex-1 flex flex-col min-h-0 bg-white overflow-hidden"
+      onClick={() => {
+        setHeaderMenuFieldId(null);
+        setAggMenuFieldId(null);
+      }}
+    >
+      {/* Scrollable grid canvas */}
+      <div className="flex-1 overflow-auto relative">
+        <div style={{ minWidth: totalContentWidth }} className="flex flex-col min-h-full">
+          {/* Header Row */}
+          <div className="sticky top-0 z-30 flex items-stretch bg-[#F7F8FA] border-b border-[#DEE0E3] select-none h-[36px]">
+            {/* Sticky Index + Select All Cell */}
+            <div
+              style={{ width: INDEX_COL_WIDTH }}
+              className="sticky left-0 z-40 shrink-0 bg-[#F7F8FA] border-r border-[#EBEDF0] flex items-center justify-center"
+            >
+              <input
+                type="checkbox"
+                checked={allSelected}
+                onChange={onToggleSelectAll}
+                className="w-3.5 h-3.5 accent-[#3370FF] cursor-pointer rounded"
+                aria-label="全选记录"
+              />
+            </div>
+
+            {visibleFields.map((field, idx) => {
+              const isFrozen = view.freezeFirstCol && idx === 0;
+              const sortRule = view.sorts.find((s) => s.fieldId === field.id);
+              const isMenuOpen = headerMenuFieldId === field.id;
+              const isDragTarget = dragOverColId === field.id && dragColId !== field.id;
+
+              return (
+                <div
+                  key={field.id}
+                  draggable={!isFrozen}
+                  onDragStart={() => setDragColId(field.id)}
+                  onDragOver={(e) => {
+                    if (!dragColId || dragColId === field.id) return;
+                    e.preventDefault();
+                    setDragOverColId(field.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverColId === field.id) setDragOverColId(null);
+                  }}
+                  onDrop={() => {
+                    if (dragColId && dragColId !== field.id) {
+                      onReorderFields(dragColId, field.id);
+                    }
+                    setDragColId(null);
+                    setDragOverColId(null);
+                  }}
+                  onDragEnd={() => {
+                    setDragColId(null);
+                    setDragOverColId(null);
+                  }}
+                  style={{
+                    width: field.width,
+                    left: isFrozen ? INDEX_COL_WIDTH : undefined,
+                  }}
+                  className={`group relative shrink-0 flex items-center px-2.5 gap-1.5 border-r border-[#EBEDF0] hover:bg-[#EFF0F2] transition-colors ${
+                    isFrozen
+                      ? 'sticky z-30 bg-[#F7F8FA] shadow-[2px_0_4px_-2px_rgba(31,35,41,0.08)]'
+                      : ''
+                  } ${isDragTarget ? 'bg-[#EBF2FF] border-l-2 border-l-[#3370FF]' : ''}`}
+                >
+                  <FieldTypeIcon type={field.type} />
+                  <span className="flex-1 text-[12.5px] font-medium text-[#1F2329] truncate">
+                    {field.name}
+                  </span>
+                  {sortRule && (
+                    <span className="text-[#3370FF] shrink-0">
+                      {sortRule.direction === 'asc' ? (
+                        <ArrowUp className="w-3 h-3" />
+                      ) : (
+                        <ArrowDown className="w-3 h-3" />
+                      )}
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setHeaderMenuFieldId(isMenuOpen ? null : field.id);
+                    }}
+                    className={`p-0.5 rounded hover:bg-[#DEE0E3] text-[#646A73] transition-opacity ${
+                      isMenuOpen ? 'opacity-100 bg-[#DEE0E3]' : 'opacity-0 group-hover:opacity-100'
+                    }`}
+                    aria-label={`${field.name} 列菜单`}
+                  >
+                    <MoreHorizontal className="w-3.5 h-3.5" />
+                  </button>
+
+                  {/* Resize handle */}
+                  <div
+                    onMouseDown={(e) => startResize(e, field)}
+                    className="absolute right-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-[#3370FF]/60 transition-colors z-10"
+                    title="拖拽调整列宽"
+                  />
+
+                  {/* Column Header Dropdown Menu */}
+                  {isMenuOpen && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute right-0 top-[calc(100%+2px)] z-50 w-44 bg-white border border-[#DEE0E3] rounded-lg shadow-[0_6px_20px_rgba(31,35,41,0.12)] py-1 text-[13px] animate-fade-in-scale"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHeaderMenuFieldId(null);
+                          onOpenEditField(field);
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#F5F6F7] text-[#1F2329]"
+                      >
+                        <Settings2 className="w-3.5 h-3.5 text-[#646A73]" />
+                        编辑字段
+                      </button>
+                      <div className="my-1 border-t border-[#EBEDF0]" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHeaderMenuFieldId(null);
+                          onSortByField(field.id, 'asc');
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#F5F6F7] text-[#1F2329]"
+                      >
+                        <ArrowUp className="w-3.5 h-3.5 text-[#646A73]" />
+                        升序排列
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHeaderMenuFieldId(null);
+                          onSortByField(field.id, 'desc');
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#F5F6F7] text-[#1F2329]"
+                      >
+                        <ArrowDown className="w-3.5 h-3.5 text-[#646A73]" />
+                        降序排列
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setHeaderMenuFieldId(null);
+                          onGroupByField(
+                            view.groupByFieldId === field.id ? null : field.id
+                          );
+                        }}
+                        className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#F5F6F7] text-[#1F2329]"
+                      >
+                        <Group className="w-3.5 h-3.5 text-[#646A73]" />
+                        {view.groupByFieldId === field.id ? '取消分组' : '按此字段分组'}
+                      </button>
+                      {!field.isPrimary && (
+                        <>
+                          <div className="my-1 border-t border-[#EBEDF0]" />
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setHeaderMenuFieldId(null);
+                              onHideField(field.id);
+                            }}
+                            className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#F5F6F7] text-[#1F2329]"
+                          >
+                            <EyeOff className="w-3.5 h-3.5 text-[#646A73]" />
+                            隐藏字段
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setHeaderMenuFieldId(null);
+                              onDeleteField(field.id);
+                            }}
+                            className="w-full flex items-center gap-2 px-3 py-1.5 hover:bg-[#FEECEC] text-[#C02E2E]"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            删除字段
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {/* Add Column Header Button */}
+            <button
+              type="button"
+              onClick={onOpenAddField}
+              title="添加字段"
+              className="w-[44px] shrink-0 flex items-center justify-center border-r border-[#EBEDF0] text-[#646A73] hover:bg-[#EFF0F2] hover:text-[#3370FF] transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Data Body Rows */}
+          <div className="flex-1">
+            {records.length === 0 ? (
+              <div className="py-16 text-center sticky left-0 max-w-md mx-auto">
+                <p className="text-[14px] font-medium text-[#1F2329]">
+                  当前筛选条件下暂无记录
+                </p>
+                <p className="mt-1 text-[12.5px] text-[#8F959E]">
+                  可以清空搜索或筛选条件，或直接添加一条新记录。
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onAddRecord()}
+                  className="mt-4 inline-flex items-center gap-1.5 px-4 py-1.5 rounded-md bg-[#3370FF] text-white text-[13px] font-medium hover:bg-[#245BDB] transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  添加新记录
+                </button>
+              </div>
+            ) : (
+              groupedSections.map((section) => {
+                const isCollapsed = collapsedGroups.has(section.key);
+                return (
+                  <div key={section.key}>
+                    {groupField && (
+                      <div className="flex items-center gap-2 px-3 h-[38px] bg-[#F7F8FA] border-b border-[#EBEDF0] sticky left-0">
+                        <button
+                          type="button"
+                          onClick={() => toggleGroupCollapse(section.key)}
+                          className="p-0.5 rounded hover:bg-[#EBEDF0] text-[#646A73]"
+                        >
+                          {isCollapsed ? (
+                            <ChevronRight className="w-4 h-4" />
+                          ) : (
+                            <ChevronDown className="w-4 h-4" />
+                          )}
+                        </button>
+                        {section.colorDot && (
+                          <span className={`w-2 h-2 rounded-full ${section.colorDot}`} />
+                        )}
+                        <span className="text-[12.5px] font-semibold text-[#1F2329]">
+                          {section.label}
+                        </span>
+                        <span className="text-[12px] font-mono text-[#8F959E] tabular-nums">
+                          {section.records.length}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onAddRecord(
+                              section.presetValue !== undefined
+                                ? { [groupField.id]: section.presetValue }
+                                : undefined
+                            )
+                          }
+                          className="ml-2 inline-flex items-center gap-1 text-[12px] text-[#646A73] hover:text-[#3370FF] transition-colors"
+                        >
+                          <Plus className="w-3 h-3" />
+                          在此分组添加
+                        </button>
+                      </div>
+                    )}
+
+                    {!isCollapsed &&
+                      (groupField
+                        ? section.records.map((r) => ({ record: r, depth: 0, childCount: 0 }))
+                        : flattenHierarchy(section.records, collapsedParents)
+                      ).map(({ record, depth, childCount }) => {
+                        const currentRowIdx = globalRowIndex++;
+                        const isSelected = selectedRecordIds.has(record.id);
+                        const rowBg = getRowHighlightBg(record);
+                        const canDragRow = Boolean(onReorderRecords) && !groupField && view.sorts.length === 0;
+                        const isRowDragOver = dragOverRowId === record.id && dragRowId !== record.id;
+
+                        return (
+                          <div
+                            key={record.id}
+                            draggable={canDragRow}
+                            onDragStart={(e) => {
+                              if (!canDragRow) return;
+                              setDragRowId(record.id);
+                              e.dataTransfer.effectAllowed = 'move';
+                            }}
+                            onDragOver={(e) => {
+                              if (!dragRowId || dragRowId === record.id) return;
+                              e.preventDefault();
+                              setDragOverRowId(record.id);
+                            }}
+                            onDragLeave={() => {
+                              if (dragOverRowId === record.id) setDragOverRowId(null);
+                            }}
+                            onDrop={() => {
+                              if (dragRowId && dragRowId !== record.id && onReorderRecords) {
+                                onReorderRecords(dragRowId, record.id);
+                              }
+                              setDragRowId(null);
+                              setDragOverRowId(null);
+                            }}
+                            onDragEnd={() => {
+                              setDragRowId(null);
+                              setDragOverRowId(null);
+                            }}
+                            style={{ height: rowHeightPx }}
+                            className={`group flex items-stretch border-b border-[#EBEDF0] transition-colors ${
+                              isSelected
+                                ? 'bg-[#EBF2FF]/60'
+                                : rowBg || 'bg-white hover:bg-[#F7F9FC]'
+                            } ${isRowDragOver ? 'border-t-2 border-t-[#3370FF]' : ''}`}
+                          >
+                            {/* Sticky Row Index + Drag Grip + Checkbox + Expand */}
+                            <div
+                              style={{ width: INDEX_COL_WIDTH }}
+                              className={`sticky left-0 z-20 shrink-0 border-r border-[#EBEDF0] flex items-center justify-center gap-0.5 transition-colors ${
+                                isSelected
+                                  ? 'bg-[#EEF4FF]'
+                                  : rowBg || 'bg-white group-hover:bg-[#F7F9FC]'
+                              }`}
+                            >
+                              {canDragRow && (
+                                <span
+                                  className="opacity-0 group-hover:opacity-100 text-[#B4B9C1] hover:text-[#646A73] cursor-grab active:cursor-grabbing"
+                                  title="拖拽排序"
+                                >
+                                  <GripVertical className="w-3 h-3" />
+                                </span>
+                              )}
+                              <div className="relative flex items-center justify-center w-5 h-5">
+                                <span
+                                  className={`font-mono text-[12px] text-[#8F959E] tabular-nums ${
+                                    isSelected ? 'hidden' : 'group-hover:hidden'
+                                  }`}
+                                >
+                                  {currentRowIdx + 1}
+                                </span>
+                                <input
+                                  type="checkbox"
+                                  checked={isSelected}
+                                  onChange={() => onToggleSelectRecord(record.id)}
+                                  className={`w-3.5 h-3.5 accent-[#3370FF] cursor-pointer ${
+                                    isSelected ? 'block' : 'hidden group-hover:block'
+                                  }`}
+                                  aria-label={`选择第 ${currentRowIdx + 1} 行`}
+                                />
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => onOpenDetail(record.id)}
+                                title="展开记录详情"
+                                className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-[#8F959E] hover:text-[#3370FF] hover:bg-[#EBF2FF] transition-all"
+                              >
+                                <Maximize2 className="w-3 h-3" />
+                              </button>
+                            </div>
+
+                            {visibleFields.map((field, fieldIdx) => {
+                              const isFrozen = view.freezeFirstCol && fieldIdx === 0;
+                              const isPrimaryCol = Boolean(field.isPrimary) || fieldIdx === 0;
+                              const isActive =
+                                activeCell?.recordId === record.id &&
+                                activeCell?.fieldId === field.id;
+                              const isEditing =
+                                editingCell?.recordId === record.id &&
+                                editingCell?.fieldId === field.id;
+                              const isReadOnly = READONLY_TYPES.has(field.type);
+                              const cellBg = getCellHighlightBg(record, field.id);
+                              const isPopoverEditor =
+                                field.type === 'select' ||
+                                field.type === 'multiSelect' ||
+                                field.type === 'owner' ||
+                                field.type === 'dateRange' ||
+                                field.type === 'attachment' ||
+                                field.type === 'relation' ||
+                                field.type === 'longText';
+                              const aiKey = `${record.id}:${field.id}`;
+
+                              return (
+                                <div
+                                  key={field.id}
+                                  tabIndex={0}
+                                  style={{
+                                    width: field.width,
+                                    left: isFrozen ? INDEX_COL_WIDTH : undefined,
+                                  }}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setHeaderMenuFieldId(null);
+                                    setAggMenuFieldId(null);
+                                    setActiveCell({ recordId: record.id, fieldId: field.id });
+                                    if (isReadOnly || field.type === 'rating') return;
+                                    if (field.type === 'checkbox') {
+                                      onUpdateCell(
+                                        record.id,
+                                        field.id,
+                                        !record.values[field.id]
+                                      );
+                                    } else if (isPopoverEditor) {
+                                      setEditingCell({ recordId: record.id, fieldId: field.id });
+                                    }
+                                  }}
+                                  onDoubleClick={() => {
+                                    if (isReadOnly || field.type === 'checkbox' || field.type === 'rating') return;
+                                    setActiveCell({ recordId: record.id, fieldId: field.id });
+                                    setEditingCell({ recordId: record.id, fieldId: field.id });
+                                  }}
+                                  onKeyDown={(e) =>
+                                    handleCellKeyDown(e, currentRowIdx, fieldIdx, record, field)
+                                  }
+                                  className={`relative shrink-0 flex items-center border-r border-[#EBEDF0] outline-none ${
+                                    isReadOnly
+                                      ? `cursor-default ${cellBg || 'bg-[#FAFBFD]'}`
+                                      : `cursor-cell ${cellBg}`
+                                  } ${
+                                    isFrozen
+                                      ? `sticky z-10 shadow-[2px_0_4px_-2px_rgba(31,35,41,0.08)] ${
+                                          isSelected
+                                            ? 'bg-[#EEF4FF]'
+                                            : cellBg || rowBg || 'bg-white group-hover:bg-[#F7F9FC]'
+                                        }`
+                                      : ''
+                                  } ${
+                                    isEditing || isActive
+                                      ? 'ring-2 ring-inset ring-[#3370FF] z-[15]'
+                                      : ''
+                                  }`}
+                                >
+                                  {isEditing && !isPopoverEditor && !isReadOnly ? (
+                                    <CellEditor
+                                      field={field}
+                                      value={record.values[field.id]}
+                                      members={members}
+                                      allTables={allTables}
+                                      onChange={(val) => onUpdateCell(record.id, field.id, val)}
+                                      onAddOption={onAddOption}
+                                      onClose={() => setEditingCell(null)}
+                                    />
+                                  ) : (
+                                    <div
+                                      style={
+                                        isPrimaryCol && depth > 0
+                                          ? { paddingLeft: 10 + depth * 18 }
+                                          : undefined
+                                      }
+                                      className="w-full h-full px-2.5 flex items-center gap-1 overflow-hidden"
+                                    >
+                                      {isPrimaryCol && !groupField && childCount > 0 && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            toggleParentCollapse(record.id);
+                                          }}
+                                          className="p-0.5 -ml-1 rounded hover:bg-[#EBEDF0] text-[#646A73] shrink-0"
+                                          title={
+                                            collapsedParents.has(record.id)
+                                              ? `展开 ${childCount} 条子记录`
+                                              : '折叠子记录'
+                                          }
+                                        >
+                                          {collapsedParents.has(record.id) ? (
+                                            <ChevronRight className="w-3.5 h-3.5" />
+                                          ) : (
+                                            <ChevronDown className="w-3.5 h-3.5" />
+                                          )}
+                                        </button>
+                                      )}
+                                      {isPrimaryCol && !groupField && depth > 0 && (
+                                        <CornerDownRight className="w-3 h-3 text-[#B4B9C1] shrink-0" />
+                                      )}
+                                      <div className="flex-1 min-w-0 overflow-hidden">
+                                        <CellDisplay
+                                          field={field}
+                                          value={record.values[field.id]}
+                                          members={members}
+                                          allTables={allTables}
+                                          compact={view.rowHeight === 'compact'}
+                                          onInlineChange={
+                                            field.type === 'rating'
+                                              ? (nextVal) => onUpdateCell(record.id, field.id, nextVal)
+                                              : undefined
+                                          }
+                                          onTriggerAI={
+                                            field.type === 'ai' && onTriggerAI
+                                              ? () => onTriggerAI(record.id, field)
+                                              : undefined
+                                          }
+                                          aiLoading={aiLoadingKeys?.has(aiKey)}
+                                        />
+                                      </div>
+                                      {isPrimaryCol && !groupField && childCount > 0 && (
+                                        <span className="shrink-0 text-[10.5px] font-mono tabular-nums text-[#8F959E] bg-[#F2F3F5] px-1 rounded">
+                                          {childCount}
+                                        </span>
+                                      )}
+                                      {isPrimaryCol && !groupField && onAddSubtask && (
+                                        <button
+                                          type="button"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            onAddSubtask(record.id);
+                                          }}
+                                          title="新增子记录"
+                                          className="opacity-0 group-hover:opacity-100 shrink-0 p-0.5 rounded text-[#8F959E] hover:text-[#3370FF] hover:bg-[#EBF2FF] transition-opacity"
+                                        >
+                                          <Plus className="w-3 h-3" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
+
+                                  {isEditing && isPopoverEditor && !isReadOnly && (
+                                    <CellEditor
+                                      field={field}
+                                      value={record.values[field.id]}
+                                      members={members}
+                                      allTables={allTables}
+                                      onChange={(val) => onUpdateCell(record.id, field.id, val)}
+                                      onAddOption={onAddOption}
+                                      onClose={() => setEditingCell(null)}
+                                    />
+                                  )}
+                                </div>
+                              );
+                            })}
+
+                            <div className="w-[44px] shrink-0 border-r border-[#EBEDF0]" />
+                          </div>
+                        );
+                      })}
+                  </div>
+                );
+              })
+            )}
+
+            {/* Quick Inline Add Record Row */}
+            <button
+              type="button"
+              onClick={() => onAddRecord()}
+              className="w-full flex items-center h-[38px] px-4 gap-2 text-[13px] text-[#646A73] hover:bg-[#F7F8FA] hover:text-[#3370FF] border-b border-[#EBEDF0] transition-colors text-left"
+            >
+              <Plus className="w-3.5 h-3.5 ml-1" />
+              <span>添加记录</span>
+            </button>
+          </div>
+
+          {/* Sticky Footer Summary / Aggregation Bar */}
+          <div className="sticky bottom-0 z-30 flex items-stretch bg-[#F7F8FA] border-t border-[#DEE0E3] h-[34px] select-none">
+            <div
+              style={{ width: INDEX_COL_WIDTH }}
+              className="sticky left-0 z-40 shrink-0 bg-[#F7F8FA] border-r border-[#EBEDF0] flex items-center justify-center text-[11px] text-[#8F959E]"
+            >
+              统计
+            </div>
+
+            {visibleFields.map((field, idx) => {
+              const isFrozen = view.freezeFirstCol && idx === 0;
+              const aggType =
+                view.aggregations[field.id] ?? (field.isPrimary ? 'count' : 'none');
+              const valueStr = computeAggregation(records, field, aggType);
+              const isAggOpen = aggMenuFieldId === field.id;
+              const allowed = getAllowedAggregations(field.type);
+
+              return (
+                <div
+                  key={field.id}
+                  style={{
+                    width: field.width,
+                    left: isFrozen ? INDEX_COL_WIDTH : undefined,
+                  }}
+                  className={`relative shrink-0 border-r border-[#EBEDF0] ${
+                    isFrozen
+                      ? 'sticky z-30 bg-[#F7F8FA] shadow-[2px_0_4px_-2px_rgba(31,35,41,0.08)]'
+                      : ''
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setAggMenuFieldId(isAggOpen ? null : field.id);
+                    }}
+                    className={`w-full h-full px-2.5 flex items-center ${
+                      field.type === 'number' || field.type === 'formula' || field.type === 'lookup'
+                        ? 'justify-end'
+                        : 'justify-start'
+                    } gap-1.5 text-[12px] hover:bg-[#EFF0F2] transition-colors`}
+                  >
+                    {aggType === 'none' ? (
+                      <span className="text-transparent group-hover:text-[#8F959E]">
+                        选择统计
+                      </span>
+                    ) : (
+                      <>
+                        <span className="text-[#8F959E] truncate">
+                          {AGGREGATION_LABELS[aggType]}
+                        </span>
+                        <span className="font-mono font-medium text-[#1F2329] tabular-nums">
+                          {valueStr}
+                        </span>
+                      </>
+                    )}
+                  </button>
+
+                  {isAggOpen && (
+                    <div
+                      onClick={(e) => e.stopPropagation()}
+                      className="absolute bottom-[calc(100%+2px)] left-0 z-50 w-36 bg-white border border-[#DEE0E3] rounded-lg shadow-[0_-6px_20px_rgba(31,35,41,0.12)] py-1 text-[12.5px] animate-fade-in-scale"
+                    >
+                      {allowed.map((t) => (
+                        <button
+                          key={t}
+                          type="button"
+                          onClick={() => {
+                            onChangeAggregation(field.id, t);
+                            setAggMenuFieldId(null);
+                          }}
+                          className={`w-full px-3 py-1.5 text-left hover:bg-[#F5F6F7] ${
+                            t === aggType
+                              ? 'text-[#3370FF] font-medium bg-[#EBF2FF]/60'
+                              : 'text-[#1F2329]'
+                          }`}
+                        >
+                          {AGGREGATION_LABELS[t]}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+            <div className="w-[44px] shrink-0" />
+          </div>
+        </div>
+      </div>
+
+      {/* Floating Batch Selection Action Bar */}
+      {selectedRecordIds.size > 0 && (
+        <div className="absolute bottom-11 left-1/2 -translate-x-1/2 z-40 flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#1F2329] text-white shadow-[0_8px_24px_rgba(31,35,41,0.28)] animate-fade-in-scale">
+          <span className="text-[12.5px] font-medium whitespace-nowrap">
+            已选中 <span className="font-mono tabular-nums">{selectedRecordIds.size}</span> 条记录
+          </span>
+          <span className="w-px h-4 bg-white/20 mx-1" />
+
+          {firstSelectField && onBatchUpdateStatus && (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setBatchStatusOpen((v) => !v)}
+                className="px-2.5 py-1 rounded text-[12px] hover:bg-white/15 transition-colors whitespace-nowrap"
+              >
+                修改{firstSelectField.name}
+              </button>
+              {batchStatusOpen && (
+                <div className="absolute bottom-[calc(100%+8px)] left-0 w-40 bg-white text-[#1F2329] border border-[#DEE0E3] rounded-lg shadow-lg py-1">
+                  {firstSelectField.options?.map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => {
+                        onBatchUpdateStatus(
+                          Array.from(selectedRecordIds),
+                          firstSelectField.id,
+                          opt.id
+                        );
+                        setBatchStatusOpen(false);
+                      }}
+                      className="w-full px-3 py-1.5 text-left text-[12.5px] hover:bg-[#F5F6F7] flex items-center gap-2"
+                    >
+                      <span
+                        className={`w-2 h-2 rounded-full ${OPTION_COLOR_MAP[opt.color].dot}`}
+                      />
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          <button
+            type="button"
+            onClick={() => {
+              onDuplicateRecords(Array.from(selectedRecordIds));
+              onClearSelection();
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[12px] hover:bg-white/15 transition-colors whitespace-nowrap"
+          >
+            <Copy className="w-3.5 h-3.5" />
+            复制
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onDeleteRecords(Array.from(selectedRecordIds));
+              onClearSelection();
+            }}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[12px] text-[#FF8787] hover:bg-white/15 transition-colors whitespace-nowrap"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            删除
+          </button>
+          <button
+            type="button"
+            onClick={onClearSelection}
+            className="ml-1 px-2 py-1 rounded text-[12px] text-white/70 hover:text-white transition-colors whitespace-nowrap"
+          >
+            取消
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
